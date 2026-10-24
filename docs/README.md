@@ -139,8 +139,8 @@ sequence:
 | `skip_events` | int | Events to skip in the first stage (`--nskip`), only when `input_files` is set |
 | `first_stage` | int | 0-based index of the first stage to execute (earlier stages are skipped, default `0`) |
 | `last_stage` | int | 0-based index of the last stage to execute (default last) |
-| `keep_last_art_file` | bool | Write the art ROOT file for the last stage (default `True`) |
-| `keep_last_hist_file` | bool | Write the histogram ROOT file for the last stage (default `True`) |
+| `keep_last_art_file` | bool | Write the art ROOT file for the last stage of the sequence (default `True`) |
+| `keep_last_hist_file` | bool | Write the histogram ROOT file for the last stage of the sequence (default `True`) |
 | `input_files` | string or list | External input files for the first stage; omit for generation pipelines. Accepts local paths or URLs (`http://`, `https://`, `root://`, `xroot://`) |
 | `stages` | mapping | Stage definitions (see below) |
 | `sequence` | list | Ordered list of stage names to run |

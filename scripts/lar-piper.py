@@ -617,16 +617,34 @@ def run_loop_stage(
     skip_step      = int(stage_def.get("skip_step", 0) or 0)
     gen_cmd_tmpl   = stage_def.get("generator_command")
     delete_inter   = bool(stage_def.get("delete_intermediate_products", False))
+    index_fmt      = stage_def.get("loop_index_format")
     last_step_mode = stage_def.get("last_step_products", "symlink")
     if last_step_mode not in ("symlink", "move"):
         _error(f"stage '[bold]{stage_name}[/bold]': 'last_step_products' must be 'symlink' or 'move', got '{last_step_mode}'.")
+        sys.exit(1)
+
+    def _fmt_index(idx: int) -> str:
+        """Render the loop index per 'loop_index_format' (spec '04d', '{:04d}' or '%04d')."""
+        if not index_fmt:
+            return str(idx)
+        fmt = str(index_fmt)
+        if "%" in fmt:
+            return fmt % idx
+        if "{" in fmt:
+            return fmt.format(idx)
+        return format(idx, fmt)
+
+    try:
+        _fmt_index(0)
+    except (ValueError, TypeError, KeyError, IndexError) as e:
+        _error(f"stage '[bold]{stage_name}[/bold]': invalid 'loop_index_format' {index_fmt!r}: {e}")
         sys.exit(1)
 
     template_path = _resolve_fhicl_template(template, dry_run=dry_run)
 
     if skip_step > 0:
         last_skipped_dir  = f"{out_dir}/step_{skip_step - 1:0{n_digits}d}"
-        last_skipped_root = f"{last_skipped_dir}/{stage_name}_{pipeline_name}.root"
+        last_skipped_root = f"{last_skipped_dir}/{stage_name}_{pipeline_name}.art.root"
         step_src_opt = f"-s {shlex.quote(last_skipped_root)}"
         _check_input_files([last_skipped_root], dry_run)
         _print(
@@ -639,12 +657,16 @@ def run_loop_stage(
     prev_root_file: Optional[str] = None
     prev_hist_file: Optional[str] = None
 
+    # Outputs the final step will actually write (mirrors the -o / -T logic).
+    last_makes_root = (not is_last_stage) or keep_last_art_file
+    last_makes_hist = (not is_last_stage) or keep_last_hist_file
+
     for i in range(n_step):
         step_is_last = (i == n_step - 1)
         step_dir  = f"{out_dir}/step_{i:0{n_digits}d}"
         step_fcl  = f"{step_dir}/{stage_name}.fcl"
-        step_root = f"{step_dir}/{stage_name}_{pipeline_name}.root"
-        step_hist = f"{step_dir}/{stage_name}_{pipeline_name}_hist.root"
+        step_root = f"{step_dir}/{stage_name}_{pipeline_name}.art.root"
+        step_hist = f"{step_dir}/{stage_name}_{pipeline_name}.tfile.root"
 
         if i < skip_step:
             prev_root_file = step_root
@@ -679,7 +701,7 @@ def run_loop_stage(
         else:
             _print(
                 f"  [step {i}] [cyan]gen[/cyan] (replace): "
-                f"[dim]'{LOOP_INDEX_MARKER}'[/dim] \u2192 [bold]{i}[/bold]"
+                f"[dim]'{LOOP_INDEX_MARKER}'[/dim] \u2192 [bold]{_fmt_index(i)}[/bold]"
                 f"  {template_path} \u2192 {step_fcl}"
             )
             if not dry_run:
@@ -690,19 +712,19 @@ def run_loop_stage(
                         f"stage '[bold]{stage_name}[/bold]': template '[bold]{template}[/bold]' "
                         f"does not contain '{LOOP_INDEX_MARKER}' — all step FCLs will be identical."
                     )
-                content = content.replace(LOOP_INDEX_MARKER, str(i))
+                content = content.replace(LOOP_INDEX_MARKER, _fmt_index(i))
                 with open(step_fcl, "w", encoding="utf-8") as fh:
                     fh.write(content)
 
         # --- lar invocation ---
         out_root_opt = (
             f"-o {shlex.quote(step_root)}"
-            if (not (is_last_stage and step_is_last)) or keep_last_art_file
+            if (not step_is_last) or last_makes_root
             else ''
         )
         out_tfs_opt = (
             f"-T {shlex.quote(step_hist)}"
-            if (not (is_last_stage and step_is_last)) or keep_last_hist_file
+            if (not step_is_last) or last_makes_hist
             else ''
         )
 
@@ -737,21 +759,27 @@ def run_loop_stage(
 
     # Place the last step's outputs in out_dir so downstream stages and the
     # user can reference them at the stage level without knowing the step index.
-    link_root = f"{out_dir}/{stage_name}_{pipeline_name}.root"
-    link_hist = f"{out_dir}/{stage_name}_{pipeline_name}_hist.root"
+    link_root = f"{out_dir}/{stage_name}_{pipeline_name}.art.root"
+    link_hist = f"{out_dir}/{stage_name}_{pipeline_name}.tfile.root"
+
+    # Only publish the last step's outputs that were actually produced.
+    pairs = []
+    if last_makes_root:
+        pairs.append((prev_root_file, link_root))
+    if last_makes_hist:
+        pairs.append((prev_hist_file, link_hist))
 
     if last_step_mode == "symlink":
         # Relative targets keep the directory structure portable.
-        rel_root = os.path.relpath(prev_root_file, out_dir)
-        rel_hist = os.path.relpath(prev_hist_file, out_dir)
-        for link, rel_target in ((link_root, rel_root), (link_hist, rel_hist)):
+        for target, link in pairs:
+            rel_target = os.path.relpath(target, out_dir)
             _print(f"  [dim]\u2192 symlink:[/dim] [cyan]{link}[/cyan] \u2192 [dim]{rel_target}[/dim]")
             if not dry_run:
                 if os.path.islink(link):
                     os.unlink(link)
                 os.symlink(rel_target, link)
     else:  # "move"
-        for src, dst in ((prev_root_file, link_root), (prev_hist_file, link_hist)):
+        for src, dst in pairs:
             _print(f"  [dim]\u2192 move:[/dim] [cyan]{src}[/cyan] \u2192 [dim]{dst}[/dim]")
             if not dry_run:
                 shutil.move(src, dst)
@@ -883,8 +911,9 @@ def run_pipeline(cfg: PipelineConfig, dry_run: bool, use_gdb: bool, timeit: bool
     out_root_file = ""
 
     for i, s in enumerate(cfg.sequence):
-        is_last_stage = (i == cfg.last_stage_run)
-        apply_keep_flags = is_last_stage
+        # keep_last_* refer to the final element of the sequence, not to
+        # last_stage (which only truncates the run).
+        apply_keep_flags = (i == len(cfg.sequence) - 1)
 
         stage_def = cfg.stages.get(s)
         if stage_def is None:
@@ -918,8 +947,8 @@ def run_pipeline(cfg: PipelineConfig, dry_run: bool, use_gdb: bool, timeit: bool
             check_lists     = []
 
         out_dir       = f"{base_dir}/{s}"
-        out_root_file = f"{out_dir}/{s}_{cfg.pipeline_name}.root"
-        out_tfs_file  = f"{out_dir}/{s}_{cfg.pipeline_name}_hist.root"
+        out_root_file = f"{out_dir}/{s}_{cfg.pipeline_name}.art.root"
+        out_tfs_file  = f"{out_dir}/{s}_{cfg.pipeline_name}.tfile.root"
 
         if i < cfg.first_stage:
             _print(f"  [dim]\u23e9 skipped (before first_stage) — output assumed at {out_root_file}[/dim]")

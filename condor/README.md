@@ -201,8 +201,8 @@ Each job produces the full pipeline directory tree:
 ```
 <eos_output_folder>/<label>_<ClusterId>/
   job_00/
-    gen/   gen_<pipeline_name>.root   gen_<pipeline_name>_hist.root
-    g4/    g4_<pipeline_name>.root    g4_<pipeline_name>_hist.root
+    gen/   gen_<pipeline_name>.art.root   gen_<pipeline_name>.tfile.root
+    g4/    g4_<pipeline_name>.art.root    g4_<pipeline_name>.tfile.root
     detsim_pds/ ...
     detsim_tpc/ ...
     tpg/   ...

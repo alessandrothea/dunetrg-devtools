@@ -34,8 +34,8 @@ lar-piper.py [-n] [-s] [-g] [-p KEY=VALUE ...] <config.yaml>
 | `skip_events` | int | Events to skip in the first stage (`--nskip`), only when `input_files` is set |
 | `first_stage` | int | Index of the first stage to execute; earlier stages are skipped (default `0`) |
 | `last_stage` | int | Index of the last stage to execute; later stages are not run (default last) |
-| `keep_last_art_file` | bool | Write the ROOT art file for the last stage (default `True`) |
-| `keep_last_hist_file` | bool | Write the histogram ROOT file for the last stage (default `True`) |
+| `keep_last_art_file` | bool | Write the ROOT art file for the last stage of the sequence (default `True`) |
+| `keep_last_hist_file` | bool | Write the histogram ROOT file for the last stage of the sequence (default `True`) |
 | `input_files` | string or list | External input file(s) for the first stage; omit for generation pipelines. Accepts local paths or URLs (`http://`, `https://`, `root://`, `xroot://`) |
 | `input_file_lists` | string or list | Plain-text file(s) each containing one input path per line; expanded and merged into `input_files` before the pipeline runs. Lines starting with `#` and blank lines are ignored. |
 | `stages` | mapping | Stage definitions (see below) |
@@ -61,6 +61,7 @@ stages:
     template: "detsim_dunevd10kt_1x8x14_3view_30deg_tpc_only_single_template.fcl"
     n_step: 112
     skip_step: 0                       # optional, default 0
+    loop_index_format: "04d"           # optional, format of @loop_index@ in the template (default: plain int)
     generator_command: "sed 's/@loop_index@/process_apa_index: {gen_idx}/'"  # optional
     delete_intermediate_products: True # optional, default False
 ```
@@ -70,6 +71,7 @@ stages:
 | `template` | yes | FCL template filename; looked up in `FHICL_FILE_PATH` |
 | `n_step` | yes | Total number of steps |
 | `skip_step` | no | Skip the first N steps (assume their output already exists) |
+| `loop_index_format` | no | Format of `@loop_index@` when substituted in the template FCL: a Python format spec (`04d`), `{:04d}` or `%04d`. Default: plain integer. Not applied to `generator_command` |
 | `generator_command` | no | Shell command to produce the per-step FCL (see below) |
 | `delete_intermediate_products` | no | Delete each step's ROOT output once consumed by the next |
 | `last_step_products` | no | How to expose the last step's output at the stage level: `"symlink"` (default) creates a relative symlink; `"move"` moves the file |
@@ -108,23 +110,25 @@ process_apa_index: @loop_index@
 
 #### Output layout for loop stages
 
-Each iteration runs in its own subdirectory and writes its ROOT output there:
+Each iteration runs in its own subdirectory (`step_<i>`, zero-padded to the width of `n_step - 1`) and writes its ROOT outputs there:
 
 ```
 <stage>/
-  <stage>_<pipeline_name>.root        ← final iteration output (stage-level input for next stage)
-  <stage>_<pipeline_name>_hist.root
-  0/
+  <stage>_<pipeline_name>.art.root    ← last iteration's art output (stage-level input for next stage)
+  <stage>_<pipeline_name>.tfile.root  ← last iteration's TFileService output
+  step_0/
     <stage>.fcl                       ← generated FCL (kept)
-    <stage>_<pipeline_name>.root      ← deleted if delete_intermediate_products: True
-  1/
+    <stage>_<pipeline_name>.art.root  ← deleted after step_1 consumes it if delete_intermediate_products: True
+    <stage>_<pipeline_name>.tfile.root
+  step_1/
+    ...
+  step_<N-1>/
     <stage>.fcl
-    <stage>_<pipeline_name>.root      ← deleted after iteration 2 consumes it
-  ...
-  N-1/
-    <stage>.fcl
-    (no ROOT here — written to parent)
+    <stage>_<pipeline_name>.art.root
+    <stage>_<pipeline_name>.tfile.root
 ```
+
+The stage-level files are relative symlinks to the last step's outputs (`last_step_products: symlink`, the default), or the outputs themselves moved up from the last step directory (`last_step_products: move`).
 
 ### Full example datacard
 
@@ -179,16 +183,16 @@ For a pipeline with stages `gen → g4 → detsim_loop → detsim_pds`, run from
 ```
 <run_dir>/
   gen/
-    gen_<pipeline_name>.root
-    gen_<pipeline_name>_hist.root
+    gen_<pipeline_name>.art.root
+    gen_<pipeline_name>.tfile.root
   g4/
-    g4_<pipeline_name>.root
-    g4_<pipeline_name>_hist.root
+    g4_<pipeline_name>.art.root
+    g4_<pipeline_name>.tfile.root
   detsim_loop/
-    detsim_loop_<pipeline_name>.root     ← output of last iteration
-    detsim_loop_<pipeline_name>_hist.root
-    0/  1/  2/  ...                      ← per-iteration subdirs with FCLs
+    detsim_loop_<pipeline_name>.art.root     ← output of last iteration
+    detsim_loop_<pipeline_name>.tfile.root
+    step_0/  step_1/  step_2/  ...           ← per-iteration subdirs with FCLs and outputs
   detsim_pds/
-    detsim_pds_<pipeline_name>.root
-    detsim_pds_<pipeline_name>_hist.root
+    detsim_pds_<pipeline_name>.art.root
+    detsim_pds_<pipeline_name>.tfile.root
 ```
