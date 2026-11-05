@@ -804,24 +804,75 @@ def _parse_override_value(s: str) -> Any:
         return s
 
 
+_TOP_LEVEL_KEYS = (
+    "pipeline_name", "n_events", "skip_events", "first_stage", "last_stage",
+    "first_event", "keep_last_art_file", "keep_last_hist_file",
+    "input_files", "input_file_lists", "stages", "sequence",
+)
+_STAGE_KEYS = (
+    "template", "n_step", "skip_step", "generator_command",
+    "delete_intermediate_products", "loop_index_format", "last_step_products",
+)
+_FIRST_EVENT_KEYS = ("run", "subrun", "event")
+
+
+def _known_children(path: Tuple[str, ...]) -> Tuple[str, ...]:
+    """Parameter names valid at `path` even when absent from the datacard."""
+    if not path:
+        return _TOP_LEVEL_KEYS
+    if len(path) == 2 and path[0] == "stages":
+        return _STAGE_KEYS
+    if path == ("first_event",):
+        return _FIRST_EVENT_KEYS
+    return ()
+
+
 def apply_overrides(cfg: Dict[str, Any], params: List[str]) -> None:
-    """Apply KEY=VALUE overrides to cfg in-place. KEY may use dot notation."""
+    """Apply KEY=VALUE overrides to cfg in-place. KEY may use dot notation.
+
+    Every key must already exist in the config or be a known parameter name;
+    anything else is rejected with a suggestion. Prefix the key with '+'
+    (e.g. -p +my.new.key=1) to deliberately create a new key.
+    """
+    import difflib
     for param in params:
         if "=" not in param:
             _error(f"--param '[bold]{param}[/bold]' must be in KEY=VALUE form.")
             sys.exit(1)
         key_path, _, raw_value = param.partition("=")
+        allow_new = key_path.startswith("+")
+        if allow_new:
+            key_path = key_path[1:]
         keys  = key_path.split(".")
+        if not all(keys):
+            _error(f"--param '{param}': empty component in key path '[bold]{key_path}[/bold]'.")
+            sys.exit(1)
         value = _parse_override_value(raw_value)
 
         node = cfg
-        for k in keys[:-1]:
+        for i, k in enumerate(keys):
             if not isinstance(node, dict):
-                _error(f"--param '{param}': key path '[bold]{key_path}[/bold]' not found in config.")
+                _error(f"--param '{param}': '[bold]{'.'.join(keys[:i])}[/bold]' is not a mapping, "
+                       f"cannot set '{k}' inside it.")
                 sys.exit(1)
             if k not in node:
-                node[k] = {}   # auto-create missing intermediate dicts
-            node = node[k]
+                known = _known_children(tuple(keys[:i]))
+                if not allow_new and k not in known:
+                    parent = '.'.join(keys[:i]) or "<top level>"
+                    candidates = sorted(set(node) | set(known))
+                    msg = f"--param '{param}': unknown parameter '[bold]{k}[/bold]' in {parent}."
+                    close = difflib.get_close_matches(k, candidates, n=3)
+                    if close:
+                        msg += f" Did you mean: {', '.join(close)}?"
+                    elif candidates:
+                        msg += f" Valid names: {', '.join(candidates)}."
+                    msg += " Use '+KEY=VALUE' to create a new key on purpose."
+                    _error(msg)
+                    sys.exit(1)
+                if i < len(keys) - 1:
+                    node[k] = {}
+            if i < len(keys) - 1:
+                node = node[k]
         node[keys[-1]] = value
         _print(f"  [bold yellow]\u21ba[/bold yellow] override  [bold]{key_path}[/bold] = {value!r}")
 
@@ -841,7 +892,7 @@ def parse_args() -> argparse.Namespace:
                    help="Disable /usr/bin/time -v wrapping around lar calls")
     p.add_argument("-p", "--param", metavar="KEY=VALUE", action="append",
                    default=[], dest="params",
-                   help="Override a config parameter (dot notation, repeatable)")
+                   help="Override a config parameter (dot notation, repeatable; unknown names are rejected, prefix with + to create a new key)")
     p.add_argument("config", help="Pipeline datacard (.json | .yaml | .yml)")
     return p.parse_args()
 

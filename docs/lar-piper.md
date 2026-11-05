@@ -176,6 +176,8 @@ lar-piper.py -n -p first_stage=2 -p stages.detsim_loop.n_step=5 pipeline.yaml
 lar-piper.py -p keep_last_art_file=False pipeline.yaml
 ```
 
+Key names are validated: a key must already exist in the datacard or be a known parameter (top-level options, stage fields such as `n_step`/`skip_step`, `first_event.run|subrun|event`). Unknown names are rejected with a "did you mean" suggestion, and `stages.<name>` must be an existing stage. To create a key on purpose, prefix it with `+` (`-p +stages.new.template=foo.fcl`).
+
 ## Output structure
 
 For a pipeline with stages `gen → g4 → detsim_loop → detsim_pds`, run from directory `<run_dir>`:
