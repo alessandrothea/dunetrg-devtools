@@ -4,13 +4,13 @@ lar-piper — LAr pipeline runner with rich terminal output.
 
 Usage:
   lar-piper [-n|--dry-run] [-s|--summary] [-g|--gdb] [--no-timeit]
-            [-p KEY=VALUE ...] <config.(json|yaml|yml)>
+            [-p KEY=VALUE ...] <config.(json|jsonc|yaml|yml)>
 
 Notes:
   - Requires `rich` for coloured output (pip install rich).
     Falls back to plain text if rich is not available.
   - YAML requires PyYAML (pip install pyyaml).
-  - Loop stages require FHICL_FILE_PATH to be set.
+  - FCLs and loop templates are looked up as given, then in FHICL_FILE_PATH.
   - Pipeline datacards are searched via LAR_PIPE_PATH.
 """
 
@@ -184,7 +184,7 @@ def load_config_file(path: str) -> Dict[str, Any]:
     """Load a datacard, choosing the loader from the file extension."""
     loader = _LOADERS.get(os.path.splitext(path)[1].lower())
     if loader is None:
-        raise PiperError("unknown config extension. Please use one of: .json, .yaml, .yml")
+        raise PiperError("unknown config extension. Please use one of: .json, .jsonc, .yaml, .yml")
     if not os.path.isfile(path):
         raise PiperError(f"file '{_esc(path)}' not found!")
     return loader(path)
@@ -731,7 +731,7 @@ def run_lar_stage(
     """Build, print and (unless dry-run) execute a single `lar` command in *cwd*.
     lar writes straight to the terminal; a failure raises CalledProcessError."""
     argv = _lar_argv(cfg_file, src_args, event_args, out_root_args, out_tfs_args, opts)
-    _print(f"{prefix}[bold]$[/bold] [cyan]{_esc(shlex.join(argv))}[/cyan]")
+    _print(f"{prefix}[bold]$[/bold] [cyan]{_esc(shlex.join(argv))}[/cyan]", soft_wrap=True)
 
     if opts.dry_run:
         return
@@ -927,7 +927,10 @@ def _parse_override_value(s: str) -> Any:
     """Parse a -p override value using YAML if available, else JSON, else raw string."""
     yaml = _import_yaml()
     if yaml is not None:
-        return yaml.safe_load(s)
+        try:
+            return yaml.safe_load(s)
+        except yaml.YAMLError as e:
+            raise PiperError(f"cannot parse --param value {_esc(repr(s))}: {_esc(e)}")
     try:
         return json.loads(s)
     except json.JSONDecodeError:
@@ -1254,7 +1257,7 @@ def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
                               f"got {_esc(repr(cfg['n_events']))}")
     skip_events = 0
     if cfg.get("skip_events") is not None:
-        skip_events = _as_int(cfg["skip_events"], "skip_events", errors) or 0
+        skip_events = _as_int(cfg["skip_events"], "skip_events", errors, minimum=0) or 0
 
     keep_art  = _opt_bool(cfg, "keep_last_art_file", True, errors)
     keep_hist = _opt_bool(cfg, "keep_last_hist_file", True, errors)
@@ -1373,8 +1376,10 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
 
             stage_start = time.monotonic()
 
-            _check_input_files(check_direct, dry_run)
-            _check_input_file_lists(check_lists, dry_run)
+            # In a dry run, outputs of earlier stages of this run don't exist yet.
+            if not (dry_run and i > cfg.first_stage):
+                _check_input_files(check_direct, dry_run)
+                _check_input_file_lists(check_lists, dry_run)
 
             if not dry_run:
                 if not os.path.isdir(out_dir):

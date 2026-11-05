@@ -893,3 +893,33 @@ def test_timing_summary_lists_completed_stages_on_failure(run_piper, monkeypatch
     names = [l.split()[0] for l in summary.splitlines() if l.strip()]
     assert "gen" in names and "TOTAL" in names
     assert "detsim" not in names
+
+
+# ---------------------------------------------------------------------------
+# Follow-up fixes after WP8
+# ---------------------------------------------------------------------------
+
+def test_malformed_param_value_is_a_clean_error(run_piper):
+    # With PyYAML this used to raise yaml.YAMLError (traceback); without it the
+    # raw string is kept and rejected by validation. Either way: clean failure.
+    _, err, code = run_piper(["-n", "-p", "n_events=[1,"], card_simple())
+    assert code != 0
+    assert "Traceback" not in err
+
+
+def test_negative_skip_events_rejected(lar_piper, tmp_path):
+    card = card_simple()
+    card["skip_events"] = -1
+    assert "skip_events must be an integer >= 0" in _invalid(lar_piper, card, tmp_path)
+
+
+def test_dry_run_does_not_flag_outputs_of_earlier_stages(run_piper):
+    out, _, code = run_piper(["-n"], _ev_card())
+    assert code == 0
+    assert "input not found" not in out
+
+
+def test_unknown_extension_message_lists_jsonc(lar_piper):
+    with pytest.raises(lar_piper.PiperError) as e:
+        lar_piper.load_config_file("card.toml")
+    assert ".jsonc" in str(e.value)
