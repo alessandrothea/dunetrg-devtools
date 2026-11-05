@@ -675,17 +675,15 @@ def _time_available() -> bool:
 def _lar_argv(
     cfg_file: str,
     src_args: Sequence[str],
-    nev_args: Sequence[str],
-    skip_events_args: Sequence[str],
+    event_args: Sequence[str],
     out_root_args: Sequence[str],
     out_tfs_args: Sequence[str],
     opts: RunOptions,
-    first_event_args: Sequence[str] = (),
 ) -> List[str]:
     """Build the argv of one `lar` call (wrapped in gdb, or /usr/bin/time -v)."""
     argv: List[str] = [
         "lar", "-c", cfg_file,
-        *src_args, *nev_args, *skip_events_args, *first_event_args,
+        *src_args, *event_args,
         *out_root_args, *out_tfs_args,
     ]
     if opts.use_gdb:
@@ -699,19 +697,16 @@ def _lar_argv(
 def run_lar_stage(
     cfg_file: str,
     src_args: Sequence[str],
-    nev_args: Sequence[str],
-    skip_events_args: Sequence[str],
+    event_args: Sequence[str],
     out_root_args: Sequence[str],
     out_tfs_args: Sequence[str],
     opts: RunOptions,
     cwd: str,
     prefix: str = "",
-    first_event_args: Sequence[str] = (),
 ) -> None:
     """Build, print and (unless dry-run) execute a single `lar` command in *cwd*.
     lar writes straight to the terminal; a failure raises CalledProcessError."""
-    argv = _lar_argv(cfg_file, src_args, nev_args, skip_events_args,
-                     out_root_args, out_tfs_args, opts, first_event_args)
+    argv = _lar_argv(cfg_file, src_args, event_args, out_root_args, out_tfs_args, opts)
     _print(f"{prefix}[bold]$[/bold] [cyan]{shlex.join(argv)}[/cyan]")
 
     if opts.dry_run:
@@ -754,15 +749,18 @@ def run_loop_stage(
     pipeline_name: str,
     out_dir: str,
     src_args: Sequence[str],
-    nev_args: Sequence[str],
+    entry_args: Sequence[str],
+    follow_args: Sequence[str],
     is_last_stage: bool,
     keep_last_art_file: bool,
     keep_last_hist_file: bool,
     opts: RunOptions,
-    first_event_args: Sequence[str] = (),
 ) -> str:
     """
     Execute a loop stage: run `lar` n_step times with per-step FCLs.
+    The first executed step (index skip_step) gets *entry_args*, every later
+    step *follow_args* (see _event_selection). For a stage that is not the
+    pipeline's entry stage the caller passes follow_args for both.
     Returns the path to the last step's ROOT output file.
     """
     dry_run        = opts.dry_run
@@ -863,20 +861,19 @@ def run_loop_stage(
         run_lar_stage(
             cfg_file=step_fcl,
             src_args=step_src_args,
-            nev_args=nev_args,
-            skip_events_args=[],   # skip_events applies only to the first non-loop stage
+            event_args=entry_args if i == skip_step else follow_args,
             out_root_args=out_root_args,
             out_tfs_args=out_tfs_args,
             opts=opts,
             cwd=step_dir,
             prefix=f"  [step {i}] ",
-            first_event_args=first_event_args if i == skip_step else [],
         )
 
-        if delete_inter and prev_root_file is not None and not dry_run:
-            if os.path.isfile(prev_root_file):
-                os.remove(prev_root_file)
-                _print(f"  [step {i}] [dim red]\u2717 deleted:[/dim red] {prev_root_file}")
+        if delete_inter and not dry_run:
+            for old in (prev_root_file, prev_hist_file):
+                if old is not None and os.path.isfile(old):
+                    os.remove(old)
+                    _print(f"  [step {i}] [dim red]\u2717 deleted:[/dim red] {old}")
 
         prev_root_file = step_root
         prev_hist_file = step_hist
@@ -1218,8 +1215,16 @@ def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
 
     # --- scalars ---
     n_events = 0
-    if cfg.get("n_events") is not None:
-        n_events = _as_int(cfg["n_events"], "n_events", errors) or 0
+    if cfg.get("n_events") is None:
+        errors.append("n_events is required (an integer >= 1, or -1 for all events)")
+    else:
+        ne = _as_int(cfg["n_events"], "n_events", errors)
+        if ne is not None:
+            if ne == -1 or ne >= 1:
+                n_events = ne
+            else:
+                errors.append(f"n_events must be an integer >= 1, or -1 for all events, "
+                              f"got {cfg['n_events']!r}")
     skip_events = 0
     if cfg.get("skip_events") is not None:
         skip_events = _as_int(cfg["skip_events"], "skip_events", errors) or 0
@@ -1265,6 +1270,16 @@ def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
     )
 
 
+def _event_selection(cfg: PipelineConfig) -> Tuple[List[str], List[str]]:
+    """(entry_args, follow_args): event-selection argv for the first executed
+    `lar` call, and for every other call."""
+    entry = ["-n", str(cfg.n_events)]
+    if cfg.skip_events > 0:
+        entry += ["--nskip", str(cfg.skip_events)]
+    entry += cfg.first_event_opt
+    return entry, ["-n", "-1"]
+
+
 def load_pipeline_config(config_arg: str, params: List[str]) -> PipelineConfig:
     """Load, apply overrides, validate, and return the pipeline configuration."""
     config_path = _resolve_config_path(config_arg)
@@ -1291,6 +1306,11 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
             raise PiperError("FCL file(s) could not be resolved. "
                              "Check FHICL_FILE_PATH and stage definitions.")
 
+    entry_args, follow_args = _event_selection(cfg)
+    if cfg.first_stage > 0 and (cfg.input_files or cfg.input_file_lists):
+        _warn(f"input_files/input_file_lists are ignored because first_stage is "
+              f"{cfg.first_stage}: the entry stage reads the previous stage's output.")
+
     for i, s in enumerate(cfg.sequence):
         # keep_last_* refer to the final element of the sequence, not to
         # last_stage (which only truncates the run).
@@ -1301,22 +1321,16 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
         _stage_rule(i, len(cfg.sequence), s, stage)
 
         if i == 0:
-            nev_args = ["-n", str(cfg.n_events)]
-            if not cfg.input_files and not cfg.input_file_lists:
-                src_args         = []
-                skip_events_args = []
-            else:
-                src_args = (build_input_files_args(cfg.input_files)
-                            + build_input_file_lists_args(cfg.input_file_lists))
-                skip_events_args = ["--nskip", str(cfg.skip_events)]
+            src_args = (build_input_files_args(cfg.input_files)
+                        + build_input_file_lists_args(cfg.input_file_lists))
             check_direct = cfg.input_files
             check_lists  = cfg.input_file_lists
         else:
-            nev_args         = ["-n", "-1"]
-            src_args         = ["-s", out_root_file]
-            skip_events_args = []
-            check_direct    = [out_root_file]
-            check_lists     = []
+            src_args     = ["-s", out_root_file]
+            check_direct = [out_root_file]
+            check_lists  = []
+        is_entry   = (i == cfg.first_stage)
+        event_args = entry_args if is_entry else follow_args
 
         out_dir       = f"{base_dir}/{s}"
         out_root_file, out_tfs_file = _stage_outputs(out_dir, s, cfg.pipeline_name)
@@ -1345,12 +1359,12 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
                     pipeline_name=cfg.pipeline_name,
                     out_dir=out_dir,
                     src_args=src_args,
-                    nev_args=nev_args,
+                    entry_args=event_args,
+                    follow_args=follow_args,
                     is_last_stage=apply_keep_flags,
                     keep_last_art_file=cfg.keep_last_art_file,
                     keep_last_hist_file=cfg.keep_last_hist_file,
                     opts=opts,
-                    first_event_args=cfg.first_event_opt,
                 )
             else:
                 out_root_args = ["-o", out_root_file] if (not apply_keep_flags or cfg.keep_last_art_file) else []
@@ -1358,13 +1372,11 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
                 run_lar_stage(
                     cfg_file=stage.fcl_path or stage.fcl,   # None only for a missing FCL in dry-run
                     src_args=src_args,
-                    nev_args=nev_args,
-                    skip_events_args=skip_events_args,
+                    event_args=event_args,
                     out_root_args=out_root_args,
                     out_tfs_args=out_tfs_args,
                     opts=opts,
                     cwd=out_dir,
-                    first_event_args=cfg.first_event_opt,
                 )
         except subprocess.CalledProcessError as exc:
             raise PiperError(

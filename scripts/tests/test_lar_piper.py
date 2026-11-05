@@ -718,3 +718,119 @@ def test_generator_command_literal_braces_rejected(lar_piper, tmp_path):
     card = _loop_with(generator_command="awk '{print $1}'")
     msg = _invalid(lar_piper, card, tmp_path)
     assert "generator_command" in msg and "{{" in msg
+
+
+# ------------------------------------------------------------------ WP5
+
+def _cmd_lines(out):
+    return [l.split("$ ", 1)[1] for l in out.splitlines() if "$ " in l]
+
+
+def _ev_card(**kw):
+    card = card_simple()
+    card.update(n_events=5, skip_events=2, first_event={"run": 1, "subrun": 2, "event": 3})
+    card.update(kw)
+    return card
+
+
+def test_event_selection_only_on_first_call(run_piper):
+    out, _, code = run_piper(["-n"], _ev_card())
+    assert code == 0
+    cmds = _cmd_lines(out)
+    assert len(cmds) == 3
+    assert "-c gen.fcl -n 5 --nskip 2 -e 1:2:3 -o " in cmds[0]
+    for c in cmds[1:]:
+        assert "-n -1" in c and "--nskip" not in c and " -e " not in c
+
+
+def test_event_selection_first_stage_simple(run_piper):
+    out, _, code = run_piper(["-n"], _ev_card(first_stage=2))
+    assert code == 0
+    cmds = _cmd_lines(out)
+    assert len(cmds) == 1 and "reco.fcl" in cmds[0]
+    assert "-n 5 --nskip 2 -e 1:2:3" in cmds[0]
+
+
+def _loop3_card(**kw):
+    card = _ev_card(**kw)
+    card["stages"]["loop"] = {"template": "loop_template.fcl", "n_step": 3}
+    card["sequence"] = ["loop", "reco"]
+    return card
+
+
+def test_event_selection_loop_entry_with_skip_step(run_piper):
+    card = _loop3_card()
+    card["stages"]["loop"]["skip_step"] = 1
+    out, _, code = run_piper(["-n"], card)
+    assert code == 0
+    cmds = _cmd_lines(out)
+    assert len(cmds) == 3   # steps 1, 2 and reco
+    assert "-n 5 --nskip 2 -e 1:2:3" in cmds[0] and "step_1" in cmds[0]
+    assert "-n -1" in cmds[1] and "step_2" in cmds[1] and "--nskip" not in cmds[1]
+    assert "-n -1" in cmds[2] and " -e " not in cmds[2]
+
+
+def test_event_selection_loop_stage0_gets_nskip(run_piper):
+    out, _, code = run_piper(["-n"], _loop3_card())
+    cmds = _cmd_lines(out)
+    assert "-n 5 --nskip 2 -e 1:2:3" in cmds[0] and "step_0" in cmds[0]
+    for c in cmds[1:]:
+        assert "-n -1" in c and "--nskip" not in c and " -e " not in c
+
+
+def test_event_selection_no_nskip_when_zero(run_piper):
+    out, _, code = run_piper(["-n"], _ev_card(skip_events=0))
+    assert code == 0
+    assert "--nskip" not in out
+    out, _, _ = run_piper(["-n"], _loop3_card(skip_events=0))
+    assert "--nskip" not in out
+
+
+def test_first_stage_ignores_inputs_with_warning(run_piper, tmp_path):
+    (tmp_path / "in.root").write_text("")
+    out, err, code = run_piper(["-n"], _ev_card(first_stage=1, input_files=["in.root"]))
+    assert code == 0
+    assert err.count("ignored because first_stage") == 1
+    assert "in.root" not in "".join(_cmd_lines(out))
+
+
+@pytest.mark.parametrize("value, ok", [(-1, True), (1, True), (0, False), (-2, False)])
+def test_n_events_range(lar_piper, tmp_path, value, ok):
+    card = card_simple()
+    card["n_events"] = value
+    if ok:
+        assert _load(lar_piper, card, tmp_path).n_events == value
+    else:
+        assert "n_events must be an integer >= 1, or -1" in _invalid(lar_piper, card, tmp_path)
+
+
+def test_n_events_required(lar_piper, tmp_path):
+    card = card_simple()
+    del card["n_events"]
+    assert "n_events is required" in _invalid(lar_piper, card, tmp_path)
+    card["n_events"] = None
+    assert "n_events is required" in _invalid(lar_piper, card, tmp_path)
+
+
+def test_n_events_string_override_ok(lar_piper, tmp_path):
+    card = card_simple()
+    del card["n_events"]
+    assert _load(lar_piper, card, tmp_path, ["+n_events=10"]).n_events == 10
+
+
+def test_delete_intermediate_removes_art_and_tfile(run_piper, monkeypatch, tmp_path):
+    monkeypatch.setattr(subprocess, "run", _fake_run([]))
+    card = {"pipeline_name": "p", "n_events": 2,
+            "stages": {"loop": {"template": "loop_template.fcl", "n_step": 3,
+                                "delete_intermediate_products": True}},
+            "sequence": ["loop"]}
+    out, err, code = run_piper(["--no-timeit"], card)
+    assert code == 0, err
+    for i in (0, 1):
+        for ext in ("art", "tfile"):
+            assert not (tmp_path / "loop" / f"step_{i}" / f"loop_p.{ext}.root").exists()
+    for ext in ("art", "tfile"):
+        assert (tmp_path / "loop" / "step_2" / f"loop_p.{ext}.root").exists()
+        link = tmp_path / "loop" / f"loop_p.{ext}.root"
+        assert link.is_symlink() and link.exists()
+    assert out.count("deleted:") == 4
