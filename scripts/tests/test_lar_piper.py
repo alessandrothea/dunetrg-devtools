@@ -363,3 +363,176 @@ def test_stage_outputs(lar_piper):
 def test_step_dir(lar_piper):
     assert lar_piper._step_dir("/o", 3, 2) == "/o/step_03"
     assert lar_piper._step_dir("/o", 12, 1) == "/o/step_12"
+
+
+# ------------------------------------------- WP3: stages and validation
+
+def _load(lar_piper, card, tmp_path, params=()):
+    import json
+    path = tmp_path / "v.json"
+    path.write_text(json.dumps(card))
+    return lar_piper.load_pipeline_config(str(path), list(params))
+
+
+def _invalid(lar_piper, card, tmp_path, params=()):
+    with pytest.raises(lar_piper.PiperError) as ei:
+        _load(lar_piper, card, tmp_path, params)
+    return str(ei.value)
+
+
+def test_parse_stage_types(lar_piper):
+    s = lar_piper._parse_stage("a", "a.fcl")
+    assert isinstance(s, lar_piper.SimpleStage) and s.fcl == "a.fcl" and s.name == "a"
+    l = lar_piper._parse_stage("b", {"template": "t.fcl", "n_step": 12,
+                                     "delete_intermediate_products": "yes",
+                                     "last_step_products": "move"})
+    assert isinstance(l, lar_piper.LoopStage)
+    assert (l.n_step, l.skip_step, l.delete_intermediate, l.last_step_mode) == (12, 0, True, "move")
+    assert l.n_digits == 2 and l.kind_label.endswith("12")
+
+
+def test_parse_stage_unsupported_type(lar_piper):
+    with pytest.raises(lar_piper.PiperError) as ei:
+        lar_piper._parse_stage("a", 3)
+    assert "unsupported definition type (int). Expected str or dict." in str(ei.value)
+
+
+@pytest.mark.parametrize("fmt, expected", [
+    ("04d", "0007"), ("{:04d}", "0007"), ("%04d", "0007"), (None, "7"),
+])
+def test_loop_stage_fmt_index(lar_piper, fmt, expected):
+    st = lar_piper.LoopStage(name="x", template="t", n_step=10, index_format=fmt)
+    assert st.fmt_index(7) == expected
+
+
+@pytest.mark.parametrize("value, expected", [
+    (True, True), (False, False), (1, True), (0, False),
+    ("True", True), ("False", False), ("yes", True), ("No", False),
+    ("ON", True), ("off", False), ("1", True), ("0", False),
+])
+def test_as_bool_truth_table(lar_piper, value, expected):
+    assert lar_piper._as_bool(value, "k") is expected
+
+
+@pytest.mark.parametrize("value", ["maybe", 2, -1, 1.5, None, [], ""])
+def test_as_bool_rejects(lar_piper, value):
+    with pytest.raises(lar_piper.PiperError) as ei:
+        lar_piper._as_bool(value, "mykey")
+    assert "mykey" in str(ei.value)
+
+
+def test_keep_last_art_false_override_dry_run(run_piper):
+    out, _, code = run_piper(["-n", "-p", "keep_last_art_file=False"], card_simple())
+    assert code == 0
+    reco = [l for l in out.splitlines() if "$ " in l and "reco.fcl" in l][0]
+    assert " -o " not in reco and " -T " in reco
+
+
+def test_keep_last_art_string_false_is_false(lar_piper, tmp_path):
+    card = card_simple()
+    card["keep_last_art_file"] = "False"
+    assert _load(lar_piper, card, tmp_path).keep_last_art_file is False
+
+
+def _with(card, **kw):
+    card = card_simple() if card is None else card
+    card.update(kw)
+    return card
+
+
+def _loop_with(**stage_kw):
+    card = loop_card(None)
+    card["stages"]["loop"].pop("loop_index_format", None)
+    card["stages"]["loop"].update(stage_kw)
+    return card
+
+
+@pytest.mark.parametrize("card_fn, expected", [
+    (lambda: _with(None, sequence=["gen", "nostage"]), "nostage"),
+    (lambda: _with(None, sequence=[]), "sequence is empty"),
+    (lambda: _with(None, sequence="gen"), "sequence must be a list"),
+    (lambda: _with(None, sequence=["gen", 3]), "sequence must be a list of stage names"),
+    (lambda: _with(None, stages=["gen.fcl"]), "stages must be a mapping"),
+    (lambda: _with(None, stages={"gen": 5}, sequence=["gen"]), "unsupported definition type"),
+    (lambda: _with(None, first_stage="x"), "first_stage must be an integer"),
+    (lambda: _with(None, first_stage=True), "first_stage must be an integer"),
+    (lambda: _with(None, last_stage=1.5), "last_stage must be an integer"),
+    (lambda: _with(None, first_stage=3), "first_stage must be in 0..2"),
+    (lambda: _with(None, first_stage=-1), "first_stage must be in 0..2"),
+    (lambda: _with(None, last_stage=3), "last_stage must be in 0..2"),
+    (lambda: _with(None, first_stage=2, last_stage=1), "first_stage (2) must be <= last_stage (1)"),
+    (lambda: _loop_with(template=""), "stages.loop.template"),
+    (lambda: _loop_with(template=4), "stages.loop.template"),
+    (lambda: _loop_with(n_step=0), "stages.loop.n_step must be an integer >= 1, got 0"),
+    (lambda: _loop_with(n_step=True), "stages.loop.n_step must be an integer >= 1"),
+    (lambda: _loop_with(n_step="abc"), "stages.loop.n_step must be an integer"),
+    (lambda: _loop_with(skip_step=3), "stages.loop.skip_step must be < n_step"),
+    (lambda: _loop_with(skip_step=-1), "stages.loop.skip_step must be an integer >= 0"),
+    (lambda: _loop_with(last_step_products="copy"), "stages.loop.last_step_products"),
+    (lambda: _loop_with(loop_index_format="{:zz}"), "stages.loop.loop_index_format"),
+    (lambda: _loop_with(loop_index_format=4), "stages.loop.loop_index_format must be a string"),
+    (lambda: _loop_with(generator_command=["sed"]), "stages.loop.generator_command must be a string"),
+    (lambda: _loop_with(delete_intermediate_products="maybe"), "stages.loop.delete_intermediate_products"),
+    (lambda: _with(None, input_files=5), "input_files must be a string or a list"),
+    (lambda: _with(None, input_file_lists=[1]), "input_file_lists must be a string or a list"),
+    (lambda: _with(None, n_events="many"), "n_events must be an integer"),
+    (lambda: _with(None, skip_events=1.5), "skip_events must be an integer"),
+    (lambda: _with(None, keep_last_art_file="maybe"), "keep_last_art_file must be a boolean"),
+    (lambda: _with(None, keep_last_hist_file=2), "keep_last_hist_file must be a boolean"),
+    (lambda: _with(None, first_event={"run": 1}), "first_event is missing required keys"),
+    (lambda: _with(None, first_event=5), "first_event must be a mapping"),
+])
+def test_validation_errors(lar_piper, tmp_path, card_fn, expected):
+    msg = _invalid(lar_piper, card_fn(), tmp_path)
+    assert msg.startswith("invalid pipeline configuration:")
+    assert expected in msg
+
+
+def test_loop_n_step_is_required(lar_piper, tmp_path):
+    card = _loop_with()
+    del card["stages"]["loop"]["n_step"]
+    assert "stages.loop.n_step is required" in _invalid(lar_piper, card, tmp_path)
+
+
+def test_all_errors_reported_at_once(lar_piper, tmp_path):
+    card = _loop_with(n_step=0)
+    card["n_events"] = "many"
+    msg = _invalid(lar_piper, card, tmp_path)
+    lines = msg.splitlines()
+    assert any("n_step" in l for l in lines)
+    assert any("n_events" in l for l in lines)
+    assert all(l.startswith("  - ") for l in lines[1:])
+
+
+def test_integer_strings_accepted(lar_piper, tmp_path):
+    cfg = _load(lar_piper, loop_card(None), tmp_path,
+                ["stages.loop.n_step=5", "n_events=3"])
+    assert cfg.stages["loop"].n_step == 5 and cfg.n_events == 3
+
+
+def test_last_stage_defaults_to_end(lar_piper, tmp_path):
+    cfg = _load(lar_piper, card_simple(), tmp_path)
+    assert cfg.last_stage_run == 2 and cfg.first_stage == 0
+
+
+def test_duplicate_sequence_entry_warns(run_piper):
+    card = card_simple()
+    card["sequence"].append("gen")
+    out, err, code = run_piper(["-n"], card)
+    assert code == 0
+    assert "more than once" in err
+
+
+def test_empty_pipeline_name_warns(run_piper):
+    card = card_simple()
+    card["pipeline_name"] = ""
+    out, err, code = run_piper(["-n"], card)
+    assert code == 0
+    assert "pipeline_name is empty" in err
+
+
+def test_validation_failure_exits_nonzero_via_main(run_piper):
+    card = loop_card(None)
+    card["stages"]["loop"]["n_step"] = 0
+    out, err, code = run_piper(["-n"], card)
+    assert code != 0 and "invalid pipeline configuration" in err
