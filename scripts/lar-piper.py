@@ -16,6 +16,7 @@ Notes:
 
 from __future__ import annotations
 import argparse
+import difflib
 import json
 import os
 import re
@@ -25,9 +26,30 @@ import sys
 import subprocess
 import pathlib
 import time
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# ----------------------------
+# Constants
+# ----------------------------
+
+_GDB_PREFIX = 'gdb -q -ex "catch throw" -ex run --args'
+
+# Marker for the implicit (no generator_command) FCL template fallback.
+# Safe in FHiCL: the language uses @word:: or @nil, never @word@ with trailing @.
+LOOP_INDEX_MARKER = "@loop_index@"
+
+_TOP_LEVEL_KEYS = (
+    "pipeline_name", "n_events", "skip_events", "first_stage", "last_stage",
+    "first_event", "keep_last_art_file", "keep_last_hist_file",
+    "input_files", "input_file_lists", "stages", "sequence",
+)
+_STAGE_KEYS = (
+    "template", "n_step", "skip_step", "generator_command",
+    "delete_intermediate_products", "loop_index_format", "last_step_products",
+)
+_FIRST_EVENT_KEYS = ("run", "subrun", "event")
+
 
 # ----------------------------
 # Rich setup (optional dep)
@@ -36,7 +58,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 try:
     from rich.console import Console
     from rich.table import Table
-    from rich.rule import Rule  # noqa: F401  (used implicitly via console.rule)
     from rich import box as _rich_box
     _console     = Console(highlight=False)
     _err_console = Console(stderr=True, highlight=False)
@@ -68,7 +89,7 @@ def _warn(msg: str) -> None:
 
 
 def _error(msg: str) -> None:
-    """Error to stderr (caller must sys.exit)."""
+    """Error to stderr (fatal errors are raised as PiperError instead)."""
     if _RICH:
         _err_console.print(f"[bold red]Error:[/bold red] {msg}")
     else:
@@ -76,13 +97,20 @@ def _error(msg: str) -> None:
 
 
 # ----------------------------
-# Parser abstraction
+# Errors
 # ----------------------------
 
-class ConfigParserBase(ABC):
-    @abstractmethod
-    def load(self, path: str) -> Dict[str, Any]: ...
+class PiperError(Exception):
+    """A fatal, user-facing error. main() prints it and exits with exit_code."""
 
+    def __init__(self, message: str, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+# ----------------------------
+# Config loading
+# ----------------------------
 
 class JSONWithCommentsDecoder(json.JSONDecoder):
     def decode(self, s: str):
@@ -90,59 +118,60 @@ class JSONWithCommentsDecoder(json.JSONDecoder):
         return super().decode(s)
 
 
-class JsonConfigParser(ConfigParserBase):
-    def load(self, path: str) -> Dict[str, Any]:
-        if not os.path.isfile(path):
-            _error(f"file '{path}' not found!")
-            sys.exit(1)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f, cls=JSONWithCommentsDecoder)
-            if not isinstance(data, dict):
-                raise ValueError("Top-level JSON must be an object.")
-            return data
-        except json.JSONDecodeError as e:
-            _error(f"parsing JSON: {e}")
-            sys.exit(1)
+def _import_yaml() -> Any:
+    """Return the yaml module, or None if PyYAML is not installed (optional dep)."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+    return yaml
 
 
-class YamlConfigParser(ConfigParserBase):
-    def load(self, path: str) -> Dict[str, Any]:
-        if not os.path.isfile(path):
-            _error(f"file '{path}' not found!")
-            sys.exit(1)
-        try:
-            import yaml
-        except ImportError:
-            _error(
-                "YAML requested but PyYAML is not installed.\n"
-                "  Install with:  [bold]pip install pyyaml[/bold]\n"
-                "  Or convert your YAML to JSON and use that."
-            )
-            sys.exit(1)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-            if not isinstance(data, dict):
-                raise ValueError("Top-level YAML must be a mapping.")
-            return data
-        except yaml.YAMLError as e:
-            _error(f"parsing YAML: {e}")
-            sys.exit(1)
+def _load_json(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f, cls=JSONWithCommentsDecoder)
+    except json.JSONDecodeError as e:
+        raise PiperError(f"parsing JSON: {e}")
+    if not isinstance(data, dict):
+        raise PiperError("Top-level JSON must be an object.")
+    return data
 
 
-# ----------------------------
-# Parser factory
-# ----------------------------
+def _load_yaml(path: str) -> Dict[str, Any]:
+    yaml = _import_yaml()
+    if yaml is None:
+        raise PiperError(
+            "YAML requested but PyYAML is not installed.\n"
+            "  Install with:  [bold]pip install pyyaml[/bold]\n"
+            "  Or convert your YAML to JSON and use that."
+        )
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except yaml.YAMLError as e:
+        raise PiperError(f"parsing YAML: {e}")
+    if not isinstance(data, dict):
+        raise PiperError("Top-level YAML must be a mapping.")
+    return data
 
-def get_parser_for(path: str) -> ConfigParserBase:
-    ext = os.path.splitext(path)[1].lower()
-    if ext in (".json", ".jsonc"):
-        return JsonConfigParser()
-    if ext in (".yaml", ".yml"):
-        return YamlConfigParser()
-    _error("unknown config extension. Please use one of: .json, .yaml, .yml")
-    sys.exit(1)
+
+_LOADERS = {
+    ".json":  _load_json,
+    ".jsonc": _load_json,
+    ".yaml":  _load_yaml,
+    ".yml":   _load_yaml,
+}
+
+
+def load_config_file(path: str) -> Dict[str, Any]:
+    """Load a datacard, choosing the loader from the file extension."""
+    loader = _LOADERS.get(os.path.splitext(path)[1].lower())
+    if loader is None:
+        raise PiperError("unknown config extension. Please use one of: .json, .yaml, .yml")
+    if not os.path.isfile(path):
+        raise PiperError(f"file '{path}' not found!")
+    return loader(path)
 
 
 # ----------------------------
@@ -181,8 +210,7 @@ def _read_list_file(path: str) -> List[str]:
         with open(path) as fh:
             return [ln.strip() for ln in fh if ln.strip() and not ln.strip().startswith('#')]
     except OSError as exc:
-        _error(f"cannot read input_file_lists entry '[bold]{path}[/bold]': {exc}")
-        sys.exit(1)
+        raise PiperError(f"cannot read input_file_lists entry '[bold]{path}[/bold]': {exc}")
 
 
 def _search_env_path(name: str, path_str: str) -> Optional[str]:
@@ -206,11 +234,10 @@ def _resolve_config_path(name: str) -> str:
         return found
     searched = [d for d in lar_pipe_path.split(":") if d]
     locations = ["<CWD>"] + searched
-    _error(
+    raise PiperError(
         f"config '[bold]{name}[/bold]' not found in: {', '.join(locations)}\n"
         f"  Set [bold]LAR_PIPE_PATH[/bold] to a colon-separated list of datacard directories."
     )
-    sys.exit(1)
 
 
 def _resolve_fcl(name: str) -> Optional[str]:
@@ -234,7 +261,6 @@ class PipelineConfig:
     n_events:            int
     skip_events:         int
     first_stage:         int
-    last_stage:          Optional[int]   # None means "run to end of sequence"
     last_stage_run:      int             # resolved index of the last stage to execute
     first_event:         Any
     first_event_opt:     str             # pre-built -e flag string (empty if not set)
@@ -244,6 +270,17 @@ class PipelineConfig:
     input_file_lists:    List[str]
     stages:              Dict[str, Any]
     sequence:            List[str]
+
+
+# ----------------------------
+# Run options
+# ----------------------------
+
+@dataclass(frozen=True)
+class RunOptions:
+    dry_run:  bool
+    use_gdb:  bool = False
+    timeit:   bool = True
 
 
 # ----------------------------
@@ -269,9 +306,10 @@ def _check_input_files(files: List[str], dry_run: bool) -> None:
             else:
                 missing.append(f)
     if missing:
-        for f in missing:
+        # Report every missing file; the last one is raised so main() exits.
+        for f in missing[:-1]:
             _error(f"input file not found: [bold]{f}[/bold]")
-        sys.exit(1)
+        raise PiperError(f"input file not found: [bold]{missing[-1]}[/bold]")
 
 
 def _check_input_file_lists(list_files: List[str], dry_run: bool) -> None:
@@ -301,11 +339,10 @@ def _resolve_fhicl_template(filename: str, dry_run: bool = False) -> str:
             f"using placeholder in dry-run output."
         )
         return f"<{filename}>"
-    _error(
+    raise PiperError(
         f"template '[bold]{filename}[/bold]' not found in FHICL_FILE_PATH.\n"
         f"  FHICL_FILE_PATH={fhicl_path!r}"
     )
-    sys.exit(1)
 
 
 def preflight_check_fcls(cfg: PipelineConfig, dry_run: bool) -> None:
@@ -354,11 +391,10 @@ def preflight_check_fcls(cfg: PipelineConfig, dry_run: bool) -> None:
         if dry_run:
             _warn(f"{len(missing)} FCL file(s) not found (dry-run: continuing anyway)")
         else:
-            _error(
+            raise PiperError(
                 f"{len(missing)} FCL file(s) could not be resolved. "
                 f"Check FHICL_FILE_PATH and stage definitions."
             )
-            sys.exit(1)
 
 
 # ----------------------------
@@ -532,7 +568,17 @@ def _print_timing_summary(stage_times: List[Tuple[str, float]]) -> None:
 # Stage execution helpers
 # ----------------------------
 
-_GDB_PREFIX = 'gdb -q -ex "catch throw" -ex run --args'
+def _stage_outputs(directory: str, stage: str, pipeline: str) -> Tuple[str, str]:
+    """Return (art_file, tfile) paths for *stage* inside *directory*."""
+    return (
+        f"{directory}/{stage}_{pipeline}.art.root",
+        f"{directory}/{stage}_{pipeline}.tfile.root",
+    )
+
+
+def _step_dir(out_dir: str, i: int, n_digits: int) -> str:
+    """Directory of loop step *i* inside a loop stage's output directory."""
+    return f"{out_dir}/step_{i:0{n_digits}d}"
 
 
 def run_lar_stage(
@@ -542,11 +588,9 @@ def run_lar_stage(
     skip_events_opt: str,
     out_root_opt: str,
     out_tfs_opt: str,
-    dry_run: bool,
+    opts: RunOptions,
     prefix: str = "",
     first_event_opt: str = "",
-    use_gdb: bool = False,
-    timeit: bool = True,
 ) -> None:
     """Build and optionally execute a single `lar` command."""
     cmd_tokens = [
@@ -560,14 +604,14 @@ def run_lar_stage(
         out_tfs_opt,
     ]
 
-    if timeit:
+    if opts.timeit:
         cmd_tokens = ['/usr/bin/time', '-v'] + cmd_tokens
     cmd_line = ' '.join(t for t in cmd_tokens if t)
-    if use_gdb:
+    if opts.use_gdb:
         cmd_line = f"{_GDB_PREFIX} {cmd_line}"
     _print(f"{prefix}[bold]$[/bold] [cyan]{cmd_line}[/cyan]")
 
-    if dry_run:
+    if opts.dry_run:
         return
 
     # shell=True is intentional: lar is invoked as a shell command and may
@@ -587,11 +631,6 @@ def run_lar_stage(
             raise subprocess.CalledProcessError(rc, proc.args)
 
 
-# Marker for the implicit (no generator_command) FCL template fallback.
-# Safe in FHiCL: the language uses @word:: or @nil, never @word@ with trailing @.
-LOOP_INDEX_MARKER = "@loop_index@"
-
-
 def run_loop_stage(
     stage_name: str,
     stage_def: Dict[str, Any],
@@ -602,15 +641,14 @@ def run_loop_stage(
     is_last_stage: bool,
     keep_last_art_file: bool,
     keep_last_hist_file: bool,
-    dry_run: bool,
+    opts: RunOptions,
     first_event_opt: str = "",
-    use_gdb: bool = False,
-    timeit: bool = True,
 ) -> str:
     """
     Execute a loop stage: run `lar` n_step times with per-step FCLs.
     Returns the path to the last step's ROOT output file.
     """
+    dry_run        = opts.dry_run
     template       = stage_def["template"]
     n_step         = int(stage_def.get("n_step", 1))
     n_digits       = len(str(max(n_step - 1, 0)))
@@ -620,8 +658,7 @@ def run_loop_stage(
     index_fmt      = stage_def.get("loop_index_format")
     last_step_mode = stage_def.get("last_step_products", "symlink")
     if last_step_mode not in ("symlink", "move"):
-        _error(f"stage '[bold]{stage_name}[/bold]': 'last_step_products' must be 'symlink' or 'move', got '{last_step_mode}'.")
-        sys.exit(1)
+        raise PiperError(f"stage '[bold]{stage_name}[/bold]': 'last_step_products' must be 'symlink' or 'move', got '{last_step_mode}'.")
 
     def _fmt_index(idx: int) -> str:
         """Render the loop index per 'loop_index_format' (spec '04d', '{:04d}' or '%04d')."""
@@ -637,14 +674,13 @@ def run_loop_stage(
     try:
         _fmt_index(0)
     except (ValueError, TypeError, KeyError, IndexError) as e:
-        _error(f"stage '[bold]{stage_name}[/bold]': invalid 'loop_index_format' {index_fmt!r}: {e}")
-        sys.exit(1)
+        raise PiperError(f"stage '[bold]{stage_name}[/bold]': invalid 'loop_index_format' {index_fmt!r}: {e}")
 
     template_path = _resolve_fhicl_template(template, dry_run=dry_run)
 
     if skip_step > 0:
-        last_skipped_dir  = f"{out_dir}/step_{skip_step - 1:0{n_digits}d}"
-        last_skipped_root = f"{last_skipped_dir}/{stage_name}_{pipeline_name}.art.root"
+        last_skipped_dir  = _step_dir(out_dir, skip_step - 1, n_digits)
+        last_skipped_root, _ = _stage_outputs(last_skipped_dir, stage_name, pipeline_name)
         step_src_opt = f"-s {shlex.quote(last_skipped_root)}"
         _check_input_files([last_skipped_root], dry_run)
         _print(
@@ -663,10 +699,9 @@ def run_loop_stage(
 
     for i in range(n_step):
         step_is_last = (i == n_step - 1)
-        step_dir  = f"{out_dir}/step_{i:0{n_digits}d}"
+        step_dir  = _step_dir(out_dir, i, n_digits)
         step_fcl  = f"{step_dir}/{stage_name}.fcl"
-        step_root = f"{step_dir}/{stage_name}_{pipeline_name}.art.root"
-        step_hist = f"{step_dir}/{stage_name}_{pipeline_name}.tfile.root"
+        step_root, step_hist = _stage_outputs(step_dir, stage_name, pipeline_name)
 
         if i < skip_step:
             prev_root_file = step_root
@@ -684,20 +719,20 @@ def run_loop_stage(
             full_gen_cmd = f"{gen_cmd} {shlex.quote(template_path)} > {shlex.quote(step_fcl)}"
             _print(f"  [step {i}] [cyan]gen[/cyan] (cmd): {full_gen_cmd}")
             if not dry_run:
-                proc = subprocess.Popen(
+                with subprocess.Popen(
                     full_gen_cmd, shell=True,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True,
-                )
-                for line in proc.stdout:
-                    print(line, end="")
-                rc = proc.wait()
+                ) as proc:
+                    for line in proc.stdout:
+                        print(line, end="")
+                    rc = proc.wait()
                 if rc != 0:
-                    _error(
+                    raise PiperError(
                         f"generator command failed at step {i}.\n"
-                        f"  Command: {full_gen_cmd}"
+                        f"  Command: {full_gen_cmd}",
+                        exit_code=rc,
                     )
-                    sys.exit(rc)
         else:
             _print(
                 f"  [step {i}] [cyan]gen[/cyan] (replace): "
@@ -738,11 +773,9 @@ def run_loop_stage(
             skip_events_opt='',   # skip_events applies only to the first non-loop stage
             out_root_opt=out_root_opt,
             out_tfs_opt=out_tfs_opt,
-            dry_run=dry_run,
+            opts=opts,
             prefix=f"  [step {i}] ",
             first_event_opt=first_event_opt if i == skip_step else '',
-            use_gdb=use_gdb,
-            timeit=timeit,
         )
 
         if delete_inter and prev_root_file is not None and not dry_run:
@@ -759,8 +792,7 @@ def run_loop_stage(
 
     # Place the last step's outputs in out_dir so downstream stages and the
     # user can reference them at the stage level without knowing the step index.
-    link_root = f"{out_dir}/{stage_name}_{pipeline_name}.art.root"
-    link_hist = f"{out_dir}/{stage_name}_{pipeline_name}.tfile.root"
+    link_root, link_hist = _stage_outputs(out_dir, stage_name, pipeline_name)
 
     # Only publish the last step's outputs that were actually produced.
     pairs = []
@@ -793,27 +825,13 @@ def run_loop_stage(
 
 def _parse_override_value(s: str) -> Any:
     """Parse a -p override value using YAML if available, else JSON, else raw string."""
-    try:
-        import yaml as _yaml
-        return _yaml.safe_load(s)
-    except ImportError:
-        pass
+    yaml = _import_yaml()
+    if yaml is not None:
+        return yaml.safe_load(s)
     try:
         return json.loads(s)
     except json.JSONDecodeError:
         return s
-
-
-_TOP_LEVEL_KEYS = (
-    "pipeline_name", "n_events", "skip_events", "first_stage", "last_stage",
-    "first_event", "keep_last_art_file", "keep_last_hist_file",
-    "input_files", "input_file_lists", "stages", "sequence",
-)
-_STAGE_KEYS = (
-    "template", "n_step", "skip_step", "generator_command",
-    "delete_intermediate_products", "loop_index_format", "last_step_products",
-)
-_FIRST_EVENT_KEYS = ("run", "subrun", "event")
 
 
 def _known_children(path: Tuple[str, ...]) -> Tuple[str, ...]:
@@ -834,27 +852,23 @@ def apply_overrides(cfg: Dict[str, Any], params: List[str]) -> None:
     anything else is rejected with a suggestion. Prefix the key with '+'
     (e.g. -p +my.new.key=1) to deliberately create a new key.
     """
-    import difflib
     for param in params:
         if "=" not in param:
-            _error(f"--param '[bold]{param}[/bold]' must be in KEY=VALUE form.")
-            sys.exit(1)
+            raise PiperError(f"--param '[bold]{param}[/bold]' must be in KEY=VALUE form.")
         key_path, _, raw_value = param.partition("=")
         allow_new = key_path.startswith("+")
         if allow_new:
             key_path = key_path[1:]
         keys  = key_path.split(".")
         if not all(keys):
-            _error(f"--param '{param}': empty component in key path '[bold]{key_path}[/bold]'.")
-            sys.exit(1)
+            raise PiperError(f"--param '{param}': empty component in key path '[bold]{key_path}[/bold]'.")
         value = _parse_override_value(raw_value)
 
         node = cfg
         for i, k in enumerate(keys):
             if not isinstance(node, dict):
-                _error(f"--param '{param}': '[bold]{'.'.join(keys[:i])}[/bold]' is not a mapping, "
+                raise PiperError(f"--param '{param}': '[bold]{'.'.join(keys[:i])}[/bold]' is not a mapping, "
                        f"cannot set '{k}' inside it.")
-                sys.exit(1)
             if k not in node:
                 known = _known_children(tuple(keys[:i]))
                 if not allow_new and k not in known:
@@ -867,8 +881,7 @@ def apply_overrides(cfg: Dict[str, Any], params: List[str]) -> None:
                     elif candidates:
                         msg += f" Valid names: {', '.join(candidates)}."
                     msg += " Use '+KEY=VALUE' to create a new key on purpose."
-                    _error(msg)
-                    sys.exit(1)
+                    raise PiperError(msg)
                 if i < len(keys) - 1:
                     node[k] = {}
             if i < len(keys) - 1:
@@ -901,35 +914,31 @@ def _build_first_event_opt(first_event: Any) -> str:
     """Validate and convert a first_event config value to a lar -e option string."""
     if not isinstance(first_event, dict):
         return ''
-    missing = [k for k in ("run", "subrun", "event") if k not in first_event]
+    missing = [k for k in _FIRST_EVENT_KEYS if k not in first_event]
     if missing:
-        _error(f"'first_event' is missing required keys: {missing}")
-        sys.exit(1)
+        raise PiperError(f"'first_event' is missing required keys: {missing}")
     return f"-e {first_event['run']}:{first_event['subrun']}:{first_event['event']}"
 
 
 def load_pipeline_config(config_arg: str, params: List[str]) -> PipelineConfig:
     """Load, apply overrides, validate, and return the pipeline configuration."""
     config_path = _resolve_config_path(config_arg)
-    cfg = get_parser_for(config_path).load(config_path)
+    cfg = load_config_file(config_path)
     apply_overrides(cfg, params)
 
     stages = cfg.get("stages") or {}
     if not isinstance(stages, dict):
-        _error("'stages' must be a mapping/object in the config.")
-        sys.exit(1)
+        raise PiperError("'stages' must be a mapping/object in the config.")
 
     sequence = cfg.get("sequence") or []
     if not isinstance(sequence, list):
-        _error("'sequence' must be a list/array in the config.")
-        sys.exit(1)
+        raise PiperError("'sequence' must be a list/array in the config.")
 
     for sname, sdef in stages.items():
         if isinstance(sdef, dict):
             n_step = int(sdef.get("n_step", 1))
             if n_step < 1:
-                _error(f"stage '[bold]{sname}[/bold]': 'n_step' must be >= 1, got {n_step}.")
-                sys.exit(1)
+                raise PiperError(f"stage '[bold]{sname}[/bold]': 'n_step' must be >= 1, got {n_step}.")
 
     last_stage = cfg.get("last_stage")
     n_stages   = len(sequence)
@@ -941,7 +950,6 @@ def load_pipeline_config(config_arg: str, params: List[str]) -> PipelineConfig:
         n_events            = int(cfg.get("n_events", 0) or 0),
         skip_events         = int(cfg.get("skip_events", 0) or 0),
         first_stage         = int(cfg.get("first_stage", 0) or 0),
-        last_stage          = None if last_stage is None else int(last_stage),
         last_stage_run      = (n_stages - 1) if last_stage is None else int(last_stage),
         first_event         = first_event,
         first_event_opt     = _build_first_event_opt(first_event),
@@ -954,8 +962,9 @@ def load_pipeline_config(config_arg: str, params: List[str]) -> PipelineConfig:
     )
 
 
-def run_pipeline(cfg: PipelineConfig, dry_run: bool, use_gdb: bool, timeit: bool = True) -> None:
+def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
     """Execute the pipeline stage sequence."""
+    dry_run = opts.dry_run
     pipeline_start = time.monotonic()
     stage_times: List[Tuple[str, float]] = []
     base_dir      = os.getcwd()
@@ -968,8 +977,7 @@ def run_pipeline(cfg: PipelineConfig, dry_run: bool, use_gdb: bool, timeit: bool
 
         stage_def = cfg.stages.get(s)
         if stage_def is None:
-            _error(f"stage '[bold]{s}[/bold]' listed in sequence but not defined in stages.")
-            sys.exit(1)
+            raise PiperError(f"stage '[bold]{s}[/bold]' listed in sequence but not defined in stages.")
 
         _stage_rule(i, len(cfg.sequence), s, stage_def)
 
@@ -998,8 +1006,7 @@ def run_pipeline(cfg: PipelineConfig, dry_run: bool, use_gdb: bool, timeit: bool
             check_lists     = []
 
         out_dir       = f"{base_dir}/{s}"
-        out_root_file = f"{out_dir}/{s}_{cfg.pipeline_name}.art.root"
-        out_tfs_file  = f"{out_dir}/{s}_{cfg.pipeline_name}.tfile.root"
+        out_root_file, out_tfs_file = _stage_outputs(out_dir, s, cfg.pipeline_name)
 
         if i < cfg.first_stage:
             _print(f"  [dim]\u23e9 skipped (before first_stage) — output assumed at {out_root_file}[/dim]")
@@ -1031,10 +1038,8 @@ def run_pipeline(cfg: PipelineConfig, dry_run: bool, use_gdb: bool, timeit: bool
                     is_last_stage=apply_keep_flags,
                     keep_last_art_file=cfg.keep_last_art_file,
                     keep_last_hist_file=cfg.keep_last_hist_file,
-                    dry_run=dry_run,
+                    opts=opts,
                     first_event_opt=cfg.first_event_opt,
-                    use_gdb=use_gdb,
-                    timeit=timeit,
                 )
             elif isinstance(stage_def, str):
                 out_root_opt = f"-o {shlex.quote(out_root_file)}" if (not apply_keep_flags or cfg.keep_last_art_file) else ''
@@ -1046,20 +1051,19 @@ def run_pipeline(cfg: PipelineConfig, dry_run: bool, use_gdb: bool, timeit: bool
                     skip_events_opt=skip_events_opt,
                     out_root_opt=out_root_opt,
                     out_tfs_opt=out_tfs_opt,
-                    dry_run=dry_run,
+                    opts=opts,
                     first_event_opt=cfg.first_event_opt,
-                    use_gdb=use_gdb,
-                    timeit=timeit,
                 )
             else:
-                _error(
+                raise PiperError(
                     f"stage '[bold]{s}[/bold]' has unsupported definition type "
                     f"({type(stage_def).__name__}). Expected str or dict."
                 )
-                sys.exit(1)
         except subprocess.CalledProcessError as exc:
-            _error(f"stage '[bold]{s}[/bold]' failed (exit code {exc.returncode}).")
-            sys.exit(exc.returncode)
+            raise PiperError(
+                f"stage '[bold]{s}[/bold]' failed (exit code {exc.returncode}).",
+                exit_code=exc.returncode,
+            )
 
         if not dry_run:
             stage_secs = time.monotonic() - stage_start
@@ -1076,16 +1080,24 @@ def run_pipeline(cfg: PipelineConfig, dry_run: bool, use_gdb: bool, timeit: bool
 # ----------------------------
 
 def main() -> None:
-    args = parse_args()
-    cfg  = load_pipeline_config(args.config, args.params)
+    try:
+        args = parse_args()
+        cfg  = load_pipeline_config(args.config, args.params)
 
-    _print_summary(cfg)
-    preflight_check_fcls(cfg, args.dry_run)
+        _print_summary(cfg)
+        preflight_check_fcls(cfg, args.dry_run)
 
-    if args.summary:
-        return
+        if args.summary:
+            return
 
-    run_pipeline(cfg, args.dry_run, args.gdb, timeit=not args.no_timeit)
+        opts = RunOptions(dry_run=args.dry_run, use_gdb=args.gdb, timeit=not args.no_timeit)
+        run_pipeline(cfg, opts)
+    except PiperError as e:
+        _error(str(e))
+        sys.exit(e.exit_code)
+    except KeyboardInterrupt:
+        _error("Interrupted")
+        sys.exit(130)
 
 
 if __name__ == "__main__":

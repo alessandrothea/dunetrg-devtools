@@ -163,11 +163,11 @@ def test_override_sets_value_with_type_parsing(lar_piper):
     assert isinstance(cfg["n_events"], int)
 
 
-def test_override_unknown_key_suggests_close_match(lar_piper, expect_failure, capsys):
+def test_override_unknown_key_suggests_close_match(lar_piper):
     cfg = {"n_events": 5}
-    code = expect_failure(lar_piper.apply_overrides, cfg, ["n_evnts=3"])
-    assert code != 0
-    assert "Did you mean" in capsys.readouterr().err
+    with pytest.raises(lar_piper.PiperError) as ei:
+        lar_piper.apply_overrides(cfg, ["n_evnts=3"])
+    assert "Did you mean" in str(ei.value)
 
 
 def test_override_plus_prefix_creates_nested_key(lar_piper):
@@ -176,23 +176,23 @@ def test_override_plus_prefix_creates_nested_key(lar_piper):
     assert cfg == {"new": {"key": 1}}
 
 
-def test_override_inside_non_mapping_fails(lar_piper, expect_failure, capsys):
+def test_override_inside_non_mapping_fails(lar_piper):
     cfg = {"n_events": 5}
-    code = expect_failure(lar_piper.apply_overrides, cfg, ["n_events.sub=1"])
-    assert code != 0
-    assert "not a mapping" in capsys.readouterr().err
+    with pytest.raises(lar_piper.PiperError) as ei:
+        lar_piper.apply_overrides(cfg, ["n_events.sub=1"])
+    assert "not a mapping" in str(ei.value)
 
 
-def test_override_empty_key_component_fails(lar_piper, expect_failure, capsys):
-    code = expect_failure(lar_piper.apply_overrides, {"a": {}}, ["a..b=1"])
-    assert code != 0
-    assert "empty" in capsys.readouterr().err
+def test_override_empty_key_component_fails(lar_piper):
+    with pytest.raises(lar_piper.PiperError) as ei:
+        lar_piper.apply_overrides({"a": {}}, ["a..b=1"])
+    assert "empty" in str(ei.value)
 
 
-def test_override_missing_equals_fails(lar_piper, expect_failure, capsys):
-    code = expect_failure(lar_piper.apply_overrides, {"n_events": 1}, ["n_events"])
-    assert code != 0
-    assert "KEY=VALUE" in capsys.readouterr().err
+def test_override_missing_equals_fails(lar_piper):
+    with pytest.raises(lar_piper.PiperError) as ei:
+        lar_piper.apply_overrides({"n_events": 1}, ["n_events"])
+    assert "KEY=VALUE" in str(ei.value)
 
 
 def test_override_known_stage_key_may_be_added(lar_piper):
@@ -277,12 +277,12 @@ def test_resolve_config_prefers_cwd(lar_piper, tmp_path, monkeypatch):
     assert lar_piper._resolve_config_path("x.json") == "x.json"
 
 
-def test_resolve_config_not_found_fails(lar_piper, tmp_path, monkeypatch, expect_failure, capsys):
+def test_resolve_config_not_found_fails(lar_piper, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LAR_PIPE_PATH", str(tmp_path / "empty"))
-    code = expect_failure(lar_piper._resolve_config_path, "nope.json")
-    assert code != 0
-    assert "not found" in capsys.readouterr().err
+    with pytest.raises(lar_piper.PiperError) as ei:
+        lar_piper._resolve_config_path("nope.json")
+    assert "not found" in str(ei.value)
 
 
 # ------------------------------------------------------------- error exits
@@ -321,3 +321,45 @@ def test_dry_run_missing_template_only_warns(run_piper):
     out, err, code = run_piper(["-n"], card)
     assert code == 0
     assert "<absent.fcl>" in out
+
+
+# ------------------------------------------------- WP2: errors and helpers
+
+def test_non_mapping_json_top_level_fails_cleanly(run_piper, tmp_path):
+    path = tmp_path / "list.json"
+    path.write_text("[1, 2, 3]")
+    out, err, code = run_piper(["-n", str(path)])
+    assert code != 0
+    assert "Top-level JSON must be an object" in err
+    assert "Traceback" not in err
+
+
+def test_non_mapping_json_top_level_raises_piper_error(lar_piper, tmp_path):
+    path = tmp_path / "list.json"
+    path.write_text("[1]")
+    with pytest.raises(lar_piper.PiperError):
+        lar_piper.load_config_file(str(path))
+
+
+def test_piper_error_exit_code(lar_piper):
+    assert lar_piper.PiperError("x").exit_code == 1
+    assert lar_piper.PiperError("x", exit_code=7).exit_code == 7
+
+
+def test_keyboard_interrupt_exits_130(run_piper, lar_piper, monkeypatch):
+    def _boom(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(lar_piper, "run_pipeline", _boom)
+    out, err, code = run_piper(["-n"], card_simple())
+    assert code == 130
+    assert "Interrupted" in err
+
+
+def test_stage_outputs(lar_piper):
+    assert lar_piper._stage_outputs("/d", "reco", "pp") == (
+        "/d/reco_pp.art.root", "/d/reco_pp.tfile.root")
+
+
+def test_step_dir(lar_piper):
+    assert lar_piper._step_dir("/o", 3, 2) == "/o/step_03"
+    assert lar_piper._step_dir("/o", 12, 1) == "/o/step_12"
