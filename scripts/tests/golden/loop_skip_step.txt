@@ -1,0 +1,7 @@
+   gen (cmd): sed -e 's/IDX/1/' <TMP>/fhicl/loop_template.fcl > <TMP>/loop/step_1/loop.fcl
+   $ /usr/bin/time -v lar -c <TMP>/loop/step_1/loop.fcl -s <TMP>/loop/step_0/loop_skip.art.root -n -1 -o <TMP>/loop/step_1/loop_skip.art.root -T <TMP>/loop/step_1/loop_skip.tfile.root
+   gen (cmd): sed -e 's/IDX/2/' <TMP>/fhicl/loop_template.fcl > <TMP>/loop/step_2/loop.fcl
+   $ /usr/bin/time -v lar -c <TMP>/loop/step_2/loop.fcl -s <TMP>/loop/step_1/loop_skip.art.root -n -1 -o <TMP>/loop/step_2/loop_skip.art.root -T <TMP>/loop/step_2/loop_skip.tfile.root
+  → move: <TMP>/loop/step_2/loop_skip.art.root → <TMP>/loop/loop_skip.art.root
+  → move: <TMP>/loop/step_2/loop_skip.tfile.root → <TMP>/loop/loop_skip.tfile.root
+$ /usr/bin/time -v lar -c ana.fcl -s <TMP>/loop/loop_skip.art.root -n -1 -o <TMP>/ana/ana_skip.art.root -T <TMP>/ana/ana_skip.tfile.root

@@ -1,0 +1,3 @@
+$ gdb -q -ex "catch throw" -ex run --args /usr/bin/time -v lar -c gen.fcl -n 5 -o <TMP>/gen/gen_simple.art.root -T <TMP>/gen/gen_simple.tfile.root
+$ gdb -q -ex "catch throw" -ex run --args /usr/bin/time -v lar -c detsim.fcl -s <TMP>/gen/gen_simple.art.root -n -1 -o <TMP>/detsim/detsim_simple.art.root -T <TMP>/detsim/detsim_simple.tfile.root
+$ gdb -q -ex "catch throw" -ex run --args /usr/bin/time -v lar -c reco.fcl -s <TMP>/detsim/detsim_simple.art.root -n -1 -o <TMP>/reco/reco_simple.art.root -T <TMP>/reco/reco_simple.tfile.root
