@@ -834,3 +834,62 @@ def test_delete_intermediate_removes_art_and_tfile(run_piper, monkeypatch, tmp_p
         link = tmp_path / "loop" / f"loop_p.{ext}.root"
         assert link.is_symlink() and link.exists()
     assert out.count("deleted:") == 4
+
+
+# ------------------------------------------------------------------ WP6
+# Terminal output: literal brackets are escaped with _esc(), so text such as
+# "[step 0]" or a list repr survives both the rich and the plain-text path.
+
+def test_loop_step_prefix_is_visible_in_dry_run(run_piper, tmp_path):
+    out, _, code = run_piper(["-n"], card_loop(tmp_path))
+    assert code == 0
+    assert "[step 0]" in out and "[step 2]" in out
+
+
+def test_stage_separator_shows_kind_tags(run_piper, tmp_path):
+    out, _, _ = run_piper(["-n"], card_simple())
+    assert "Stage 1/3: gen  [simple]" in out
+    out, _, _ = run_piper(["-n"], card_loop(tmp_path))
+    assert "[loop ×3]" in out
+
+
+def test_esc_strip_markup_round_trip(lar_piper):
+    assert lar_piper._strip_markup("[bold]x[/bold] " + lar_piper._esc("[a] b[1]")) == "x [a] b[1]"
+
+
+@pytest.mark.parametrize("name", ["run[1]", "run[bold]"])
+def test_bracketed_pipeline_name_appears_intact_in_commands(run_piper, name):
+    card = card_simple()
+    card["pipeline_name"] = name
+    out, _, code = run_piper(["-n"], card)
+    assert code == 0
+    cmds = _cmd_lines(out)
+    assert len(cmds) == 3 and all(name in c for c in cmds)
+
+
+def test_list_repr_in_validation_error_keeps_brackets(run_piper):
+    card = card_simple()
+    card["sequence"] = [1, 2]
+    out, err, code = run_piper(["-n"], card)
+    assert code != 0
+    assert "got [1, 2]" in err
+
+
+def test_timing_summary_lists_completed_stages_on_failure(run_piper, monkeypatch):
+    def fake(argv, cwd=None, check=False, shell=False, **kw):
+        if any("detsim.fcl" in a for a in argv):
+            raise subprocess.CalledProcessError(3, argv)
+        args = list(argv)
+        for flag in ("-o", "-T"):
+            if flag in args:
+                pathlib.Path(args[args.index(flag) + 1]).write_text("x")
+        return subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(subprocess, "run", fake)
+    out, err, code = run_piper(["--no-timeit"], card_simple())
+    assert code == 3
+    assert "failed (exit code 3)" in err
+    assert "Timing summary" in out
+    summary = out.split("Timing summary", 1)[1]
+    names = [l.split()[0] for l in summary.splitlines() if l.strip()]
+    assert "gen" in names and "TOTAL" in names
+    assert "detsim" not in names

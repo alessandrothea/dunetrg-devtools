@@ -71,9 +71,21 @@ except ImportError:
     _RICH = False
 
 
+def _esc(s: Any) -> str:
+    """Escape literal brackets so rich shows them as text.
+
+    Convention: markup tags are written literally; every literal `[` in text
+    must be escaped with `_esc()`."""
+    return str(s).replace("[", "\\[")
+
+
 def _strip_markup(s: str) -> str:
-    """Remove rich markup tags for plain-text fallback."""
-    return re.sub(r'\[/?[^\]]*\]', '', s)
+    """Plain-text fallback: drop markup tags and un-escape `\\[` back to `[`.
+
+    Convention: markup tags are written literally; every literal `[` in text
+    must be escaped with `_esc()`."""
+    s = re.sub(r"(?<!\\)\[/?[a-zA-Z#@][^\[\]]*\]", "", s)
+    return s.replace("\\[", "[")
 
 
 def _print(msg: str = "", **kw) -> None:
@@ -136,7 +148,7 @@ def _load_json(path: str) -> Dict[str, Any]:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f, cls=JSONWithCommentsDecoder)
     except json.JSONDecodeError as e:
-        raise PiperError(f"parsing JSON: {e}")
+        raise PiperError(f"parsing JSON: {_esc(e)}")
     if not isinstance(data, dict):
         raise PiperError("Top-level JSON must be an object.")
     return data
@@ -154,7 +166,7 @@ def _load_yaml(path: str) -> Dict[str, Any]:
         with open(path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
     except yaml.YAMLError as e:
-        raise PiperError(f"parsing YAML: {e}")
+        raise PiperError(f"parsing YAML: {_esc(e)}")
     if not isinstance(data, dict):
         raise PiperError("Top-level YAML must be a mapping.")
     return data
@@ -174,7 +186,7 @@ def load_config_file(path: str) -> Dict[str, Any]:
     if loader is None:
         raise PiperError("unknown config extension. Please use one of: .json, .yaml, .yml")
     if not os.path.isfile(path):
-        raise PiperError(f"file '{path}' not found!")
+        raise PiperError(f"file '{_esc(path)}' not found!")
     return loader(path)
 
 
@@ -192,7 +204,7 @@ def as_input_files(node: Any, key: str = "input_files",
         return [node]
     if isinstance(node, list) and all(isinstance(x, str) for x in node):
         return list(node)
-    msg = f"{key} must be a string or a list of strings, got {node!r}"
+    msg = f"{key} must be a string or a list of strings, got {_esc(repr(node))}"
     if errors is None:
         raise PiperError(msg)
     errors.append(msg)
@@ -227,7 +239,7 @@ def _read_list_file(path: str) -> List[str]:
         with open(path) as fh:
             return [ln.strip() for ln in fh if ln.strip() and not ln.strip().startswith('#')]
     except OSError as exc:
-        raise PiperError(f"cannot read input_file_lists entry '[bold]{path}[/bold]': {exc}")
+        raise PiperError(f"cannot read input_file_lists entry '[bold]{_esc(path)}[/bold]': {_esc(exc)}")
 
 
 def _search_env_path(name: str, path_str: str) -> Optional[str]:
@@ -254,7 +266,7 @@ def _resolve_config_path(name: str) -> str:
     searched = [d for d in lar_pipe_path.split(":") if d]
     locations = ["<CWD>"] + searched
     raise PiperError(
-        f"config '[bold]{name}[/bold]' not found in: {', '.join(locations)}\n"
+        f"config '[bold]{_esc(name)}[/bold]' not found in: {_esc(', '.join(locations))}\n"
         f"  Set [bold]LAR_PIPE_PATH[/bold] to a colon-separated list of datacard directories."
     )
 
@@ -387,20 +399,20 @@ def _check_input_files(files: List[str], dry_run: bool) -> None:
     for f in files:
         if _is_url(f):
             if dry_run:
-                _print(f"  [blue]↗[/blue] input url:       [dim]{f}[/dim]")
+                _print(f"  [blue]↗[/blue] input url:       [dim]{_esc(f)}[/dim]")
         elif os.path.isfile(f):
             if dry_run:
-                _print(f"  [green]✔[/green] input exists:    [dim]{f}[/dim]")
+                _print(f"  [green]✔[/green] input exists:    [dim]{_esc(f)}[/dim]")
         else:
             if dry_run:
-                _print(f"  [yellow]✘ input not found: {f}[/yellow]")
+                _print(f"  [yellow]✘ input not found: {_esc(f)}[/yellow]")
             else:
                 missing.append(f)
     if missing:
         # Report every missing file; the last one is raised so main() exits.
         for f in missing[:-1]:
-            _error(f"input file not found: [bold]{f}[/bold]")
-        raise PiperError(f"input file not found: [bold]{missing[-1]}[/bold]")
+            _error(f"input file not found: [bold]{_esc(f)}[/bold]")
+        raise PiperError(f"input file not found: [bold]{_esc(missing[-1])}[/bold]")
 
 
 def _check_input_file_lists(list_files: List[str], dry_run: bool) -> None:
@@ -438,7 +450,7 @@ def _resolve_stage_fcls(cfg: PipelineConfig, dry_run: bool
         if isinstance(stage, LoopStage):
             if stored is None and dry_run:
                 _warn(
-                    f"template '[bold]{stage.template}[/bold]' not found in FHICL_FILE_PATH — "
+                    f"template '[bold]{_esc(stage.template)}[/bold]' not found in FHICL_FILE_PATH — "
                     f"using placeholder in dry-run output."
                 )
                 stage.template_path = f"<{stage.template}>"
@@ -458,29 +470,21 @@ def preflight_check_fcls(cfg: PipelineConfig, dry_run: bool) -> None:
 
     missing = [r for r in rows if r[3] is None]
 
-    if _RICH:
-        _console.print()
-        _console.rule("[bold]Pre-flight FCL check[/bold]", style="dim white", align="left")
-        tbl = Table(show_header=True, box=_rich_box.SIMPLE)
-        tbl.add_column("#",       style="dim", width=3)
-        tbl.add_column("Stage",   style="bold")
-        tbl.add_column("FCL",     style="cyan")
-        tbl.add_column("Status")
-        for idx, name, fcl_name, resolved in rows:
-            status = (
-                f"[green]\u2714[/green] [dim]{resolved}[/dim]" if resolved
-                else "[bold red]\u2718  not found[/bold red]"
-            )
-            tbl.add_row(str(idx), name, fcl_name, status)
-        _console.print(tbl)
-    else:
-        print("\nPre-flight FCL check")
-        print("-" * 40)
-        for idx, name, fcl_name, resolved in rows:
-            mark   = "\u2714" if resolved else "\u2718"
-            detail = resolved if resolved else "NOT FOUND"
-            print(f"  {mark}  [{idx}] {name}  {fcl_name}  ->  {detail}")
-        print()
+    table_rows: List[List[str]] = []
+    for idx, name, fcl_name, resolved in rows:
+        status = (
+            f"[green]\u2714[/green] [dim]{_esc(resolved)}[/dim]" if resolved
+            else "[bold red]\u2718  not found[/bold red]"
+        )
+        table_rows.append([str(idx), _esc(name), _esc(fcl_name), status])
+    _render_table(
+        "Pre-flight FCL check",
+        [("#",     {"style": "dim", "width": 3}),
+         ("Stage", {"style": "bold"}),
+         ("FCL",   {"style": "cyan"}),
+         ("Status", {})],
+        table_rows,
+    )
 
     if missing:
         if dry_run:
@@ -502,90 +506,124 @@ def _stage_rule(i: int, total: int, name: str, stage: Stage) -> None:
     title = f"Stage {i + 1}/{total}: {name}  {tag}"
     if _RICH:
         _console.print()
-        _console.rule(f"[bold green]{title}[/bold green]", style="dim white", align="left")
+        _console.rule(f"[bold green]{_esc(title)}[/bold green]", style="dim white", align="left")
     else:
         bar = "\u2500" * max(60, len(title) + 4)
         print(f"\n{bar}\n  {title}\n{bar}")
 
 
-def _print_summary(cfg: PipelineConfig) -> None:
-    """Print pipeline configuration as rich tables (or plain text)."""
-    if _RICH:
-        # --- config params table ---
-        tbl = Table(show_header=False, box=None, padding=(0, 2))
-        tbl.add_column(style="bold cyan", no_wrap=True)
-        tbl.add_column()
-        tbl.add_row("pipeline",         f"[bold]{cfg.pipeline_name}[/bold]")
-        tbl.add_row("config",           cfg.config_path)
-        tbl.add_row("input_file_lists", ' '.join(cfg.input_file_lists) if cfg.input_file_lists else "[dim](none)[/dim]")
-        tbl.add_row("input_files",      ' '.join(cfg.input_files)      if cfg.input_files      else "[dim](none)[/dim]")
-        tbl.add_row("n_events",         str(cfg.n_events))
-        tbl.add_row("skip_events",      str(cfg.skip_events))
-        tbl.add_row("first_event",
-            f"{cfg.first_event['run']}:{cfg.first_event['subrun']}:{cfg.first_event['event']}"
-            if isinstance(cfg.first_event, dict) else "[dim](none)[/dim]"
-        )
-        tbl.add_row("first_stage",          str(cfg.first_stage))
-        tbl.add_row("last_stage",           str(cfg.last_stage_run))
-        tbl.add_row("keep_last_art_file",   str(cfg.keep_last_art_file))
-        tbl.add_row("keep_last_hist_file",  str(cfg.keep_last_hist_file))
-        _console.print(tbl)
+def _render_table(
+    title: Optional[str],
+    columns: Sequence[Tuple[str, Dict[str, Any]]],
+    rows: Sequence[Sequence[str]],
+    show_header: bool = True,
+    row_styles: Optional[Sequence[str]] = None,
+    footer: Optional[Sequence[str]] = None,
+) -> None:
+    """Print a table as a rich Table, or as fixed-width plain text without rich.
 
-        # --- stages table ---
-        stg = Table(show_header=True, box=_rich_box.SIMPLE)
-        stg.add_column("#",     style="dim", width=3)
-        stg.add_column("Stage", style="bold")
-        stg.add_column("Type",  style="cyan", no_wrap=True)
-        stg.add_column("Configuration")
-        for idx, name in enumerate(cfg.sequence):
-            v = cfg.stages[name]
-            stype = v.kind_label
-            if isinstance(v, LoopStage):
-                sconf = f"template: {v.template}  last_step: {v.last_step_mode}"
-            else:
-                sconf = v.fcl
-            out_of_range = idx < cfg.first_stage or idx > cfg.last_stage_run
-            row_style = "dim" if out_of_range else ""
-            if idx < cfg.first_stage:
-                skip_mark = " [dim](before first_stage)[/dim]"
-            elif idx > cfg.last_stage_run:
-                skip_mark = " [dim](after last_stage)[/dim]"
-            else:
-                skip_mark = ""
-            stg.add_row(str(idx), name + skip_mark, stype, sconf, style=row_style)
-        _console.print(stg)
-    else:
-        # Plain fallback
-        print(f"pipeline         = {cfg.pipeline_name}")
-        print(f"config           = {cfg.config_path}")
-        print(f"input_file_lists = {' '.join(cfg.input_file_lists) if cfg.input_file_lists else '(none)'}")
-        print(f"input_files      = {' '.join(cfg.input_files)      if cfg.input_files      else '(none)'}")
-        print(f"n_events         = {cfg.n_events}")
-        print(f"skip_events      = {cfg.skip_events}")
-        fe_str = (
-            f"{cfg.first_event['run']}:{cfg.first_event['subrun']}:{cfg.first_event['event']}"
-            if isinstance(cfg.first_event, dict) else "(none)"
-        )
-        print(f"first_event      = {fe_str}")
-        print(f"first_stage      = {cfg.first_stage}")
-        print(f"last_stage       = {cfg.last_stage_run}")
-        print(f"keep_last_art_file  = {cfg.keep_last_art_file}")
-        print(f"keep_last_hist_file = {cfg.keep_last_hist_file}")
-        print()
-        print("Stages (sequence order):")
-        for idx, name in enumerate(cfg.sequence):
-            v = cfg.stages[name]
-            if idx < cfg.first_stage:
-                marker = " [before first_stage]"
-            elif idx > cfg.last_stage_run:
-                marker = " [after last_stage]"
-            else:
-                marker = ""
-            if isinstance(v, LoopStage):
-                print(f"  {idx}. {name}  [{v.kind_label}  last_step: {v.last_step_mode}]{marker}")
-            else:
-                print(f"  {idx}. {name}  → {v.fcl}{marker}")
-        print()
+    *title* is plain text (bold rule with rich, underlined heading without).
+    *columns* holds (header, add_column kwargs) pairs. Cells are markup strings:
+    escape literal brackets with _esc(). *footer*, if given, is printed after a
+    separator line (used for TOTAL rows)."""
+    if _RICH:
+        if title:
+            _console.print()
+            _console.rule(f"[bold]{_esc(title)}[/bold]", style="dim white", align="left")
+        if show_header:
+            tbl = Table(show_header=True, box=_rich_box.SIMPLE)
+        else:
+            tbl = Table(show_header=False, box=None, padding=(0, 2))
+        for header, kwargs in columns:
+            tbl.add_column(header, **kwargs)
+        for i, row in enumerate(rows):
+            tbl.add_row(*row, style=row_styles[i] if row_styles else None)
+        if footer:
+            tbl.add_section()
+            tbl.add_row(*footer)
+        _console.print(tbl)
+        return
+
+    if title:
+        print(f"\n{title}")
+        print("-" * max(40, len(title)))
+    headers = [h for h, _ in columns]
+    right = [kwargs.get("justify") == "right" for _, kwargs in columns]
+    body = [[_strip_markup(c) for c in row] for row in rows]
+    foot = [_strip_markup(c) for c in footer] if footer else None
+    measured = body + ([foot] if foot else []) + ([headers] if show_header else [])
+    widths = [max((len(r[j]) for r in measured), default=0) for j in range(len(columns))]
+
+    def line(cells: Sequence[str]) -> str:
+        parts = [c.rjust(widths[j]) if right[j] else c.ljust(widths[j])
+                 for j, c in enumerate(cells)]
+        return ("  " + "  ".join(parts)).rstrip()
+
+    rule_line = "  " + "  ".join("-" * w for w in widths)
+    if show_header:
+        print(line(headers))
+        print(rule_line)
+    for r in body:
+        print(line(r))
+    if foot:
+        print(rule_line)
+        print(line(foot))
+    print()
+
+
+def _print_summary(cfg: PipelineConfig) -> None:
+    """Print the pipeline configuration as a key/value table and a stage table."""
+    fe_str = (
+        f"{cfg.first_event['run']}:{cfg.first_event['subrun']}:{cfg.first_event['event']}"
+        if isinstance(cfg.first_event, dict) else None
+    )
+    none_cell = "[dim](none)[/dim]"
+    kv_rows = [
+        ["pipeline",            f"[bold]{_esc(cfg.pipeline_name)}[/bold]"],
+        ["config",              _esc(cfg.config_path)],
+        ["input_file_lists",    _esc(' '.join(cfg.input_file_lists)) if cfg.input_file_lists else none_cell],
+        ["input_files",         _esc(' '.join(cfg.input_files)) if cfg.input_files else none_cell],
+        ["n_events",            str(cfg.n_events)],
+        ["skip_events",         str(cfg.skip_events)],
+        ["first_event",         _esc(fe_str) if fe_str is not None else none_cell],
+        ["first_stage",         str(cfg.first_stage)],
+        ["last_stage",          str(cfg.last_stage_run)],
+        ["keep_last_art_file",  str(cfg.keep_last_art_file)],
+        ["keep_last_hist_file", str(cfg.keep_last_hist_file)],
+    ]
+    _render_table(
+        None,
+        [("", {"style": "bold cyan", "no_wrap": True}), ("", {})],
+        kv_rows,
+        show_header=False,
+    )
+
+    stage_rows: List[List[str]] = []
+    styles: List[str] = []
+    for idx, name in enumerate(cfg.sequence):
+        v = cfg.stages[name]
+        if isinstance(v, LoopStage):
+            sconf = _esc(f"template: {v.template}  last_step: {v.last_step_mode}")
+        else:
+            sconf = _esc(v.fcl)
+        if idx < cfg.first_stage:
+            skip_mark = f" [dim]{_esc('[before first_stage]')}[/dim]"
+        elif idx > cfg.last_stage_run:
+            skip_mark = f" [dim]{_esc('[after last_stage]')}[/dim]"
+        else:
+            skip_mark = ""
+        out_of_range = idx < cfg.first_stage or idx > cfg.last_stage_run
+        stage_rows.append([str(idx), _esc(name) + skip_mark, _esc(v.kind_label), sconf])
+        styles.append("dim" if out_of_range else "")
+    _render_table(
+        None,
+        [("#",             {"style": "dim", "width": 3}),
+         ("Stage",         {"style": "bold"}),
+         ("Type",          {"style": "cyan", "no_wrap": True}),
+         ("Configuration", {})],
+        stage_rows,
+        row_styles=styles,
+    )
 
 
 # ----------------------------
@@ -609,7 +647,7 @@ def _print_stage_timing(name: str, stage_secs: float, total_secs: float) -> None
     total_str = _fmt_duration(total_secs)
     if _RICH:
         _console.print(
-            f"  [dim]⏱  {name} done in "
+            f"  [dim]⏱  {_esc(name)} done in "
             f"[bold white]{stage_str}[/bold white]"
             f"  (pipeline total: [bold white]{total_str}[/bold white])[/dim]"
         )
@@ -621,33 +659,19 @@ def _print_timing_summary(stage_times: List[Tuple[str, float]]) -> None:
     if not stage_times:
         return
     total_secs = sum(secs for _, secs in stage_times)
-    cumulative  = 0.0
-
-    if _RICH:
-        _console.print()
-        _console.rule("[bold]Timing summary[/bold]", style="dim white", align="left")
-        tbl = Table(show_header=True, box=_rich_box.SIMPLE)
-        tbl.add_column("Stage",      style="bold",     no_wrap=True)
-        tbl.add_column("Duration",   style="cyan",     justify="right")
-        tbl.add_column("Cumulative", style="dim cyan", justify="right")
-        for name, secs in stage_times:
-            cumulative += secs
-            tbl.add_row(name, _fmt_duration(secs), _fmt_duration(cumulative))
-        tbl.add_section()
-        tbl.add_row("[bold]TOTAL[/bold]", f"[bold]{_fmt_duration(total_secs)}[/bold]", "")
-        _console.print(tbl)
-    else:
-        col = 22
-        print("\nTiming summary")
-        print("-" * (col + 28))
-        print(f"  {'Stage':<{col}} {'Duration':>10}  {'Cumulative':>10}")
-        print("  " + "-" * (col + 24))
-        for name, secs in stage_times:
-            cumulative += secs
-            print(f"  {name:<{col}} {_fmt_duration(secs):>10}  {_fmt_duration(cumulative):>10}")
-        print("  " + "-" * (col + 24))
-        print(f"  {'TOTAL':<{col}} {_fmt_duration(total_secs):>10}")
-        print()
+    cumulative = 0.0
+    rows: List[List[str]] = []
+    for name, secs in stage_times:
+        cumulative += secs
+        rows.append([_esc(name), _fmt_duration(secs), _fmt_duration(cumulative)])
+    _render_table(
+        "Timing summary",
+        [("Stage",      {"style": "bold", "no_wrap": True}),
+         ("Duration",   {"style": "cyan", "justify": "right"}),
+         ("Cumulative", {"style": "dim cyan", "justify": "right"})],
+        rows,
+        footer=["[bold]TOTAL[/bold]", f"[bold]{_fmt_duration(total_secs)}[/bold]", ""],
+    )
 
 
 # ----------------------------
@@ -707,7 +731,7 @@ def run_lar_stage(
     """Build, print and (unless dry-run) execute a single `lar` command in *cwd*.
     lar writes straight to the terminal; a failure raises CalledProcessError."""
     argv = _lar_argv(cfg_file, src_args, event_args, out_root_args, out_tfs_args, opts)
-    _print(f"{prefix}[bold]$[/bold] [cyan]{shlex.join(argv)}[/cyan]")
+    _print(f"{prefix}[bold]$[/bold] [cyan]{_esc(shlex.join(argv))}[/cyan]")
 
     if opts.dry_run:
         return
@@ -716,7 +740,7 @@ def run_lar_stage(
     try:
         subprocess.run(argv, cwd=cwd, check=True)
     except FileNotFoundError as exc:
-        raise PiperError(f"cannot execute '{argv[0]}': {exc.strerror or exc}", exit_code=127)
+        raise PiperError(f"cannot execute '{_esc(argv[0])}': {_esc(exc.strerror or exc)}", exit_code=127)
 
 
 def _publish_last_step(pairs: Sequence[Tuple[str, str]], mode: str,
@@ -728,13 +752,13 @@ def _publish_last_step(pairs: Sequence[Tuple[str, str]], mode: str,
         if mode == "symlink":
             # Relative targets keep the directory structure portable.
             rel_target = os.path.relpath(src, out_dir)
-            _print(f"  [dim]\u2192 symlink:[/dim] [cyan]{dst}[/cyan] \u2192 [dim]{rel_target}[/dim]")
+            _print(f"  [dim]\u2192 symlink:[/dim] [cyan]{_esc(dst)}[/cyan] \u2192 [dim]{_esc(rel_target)}[/dim]")
         else:
-            _print(f"  [dim]\u2192 move:[/dim] [cyan]{src}[/cyan] \u2192 [dim]{dst}[/dim]")
+            _print(f"  [dim]\u2192 move:[/dim] [cyan]{_esc(src)}[/cyan] \u2192 [dim]{_esc(dst)}[/dim]")
         if dry_run:
             continue
         if not os.path.exists(src):
-            _warn(f"last-step output not found, not publishing: [bold]{src}[/bold]")
+            _warn(f"last-step output not found, not publishing: [bold]{_esc(src)}[/bold]")
             continue
         if os.path.lexists(dst):
             os.unlink(dst)
@@ -777,7 +801,7 @@ def run_loop_stage(
     template_path = stage.template_path   # resolved once by preflight_check_fcls
     if template_path is None:
         if not dry_run:
-            raise PiperError(f"template '[bold]{template}[/bold]' of stage '{stage_name}' was not resolved.")
+            raise PiperError(f"template '[bold]{_esc(template)}[/bold]' of stage '{_esc(stage_name)}' was not resolved.")
         template_path = f"<{template}>"
 
     step_src_args: List[str]
@@ -788,7 +812,7 @@ def run_loop_stage(
         _check_input_files([last_skipped_root], dry_run)
         _print(
             f"  [dim]\u23e9 skipping steps [bold]0..{skip_step - 1}[/bold]; "
-            f"assuming input: {last_skipped_root}[/dim]"
+            f"assuming input: {_esc(last_skipped_root)}[/dim]"
         )
     else:
         step_src_args = list(src_args)
@@ -802,6 +826,7 @@ def run_loop_stage(
 
     for i in range(n_step):
         step_is_last = (i == n_step - 1)
+        step_tag  = _esc(f"[step {i}]")   # literal text, shown as-is
         step_dir  = _step_dir(out_dir, i, n_digits)
         step_fcl  = f"{step_dir}/{stage_name}.fcl"
         step_root, step_hist = _stage_outputs(step_dir, stage_name, pipeline_name)
@@ -814,13 +839,13 @@ def run_loop_stage(
         if not dry_run:
             if not os.path.isdir(step_dir):
                 os.makedirs(step_dir)
-                _print(f"  [step {i}] [green]\u271a Created:[/green] {step_dir}")
+                _print(f"  {step_tag} [green]\u271a Created:[/green] {_esc(step_dir)}")
 
         # --- FCL generation ---
         if gen_cmd_tmpl is not None:
             gen_cmd      = gen_cmd_tmpl.format(gen_idx=i, loop_index=LOOP_INDEX_MARKER)
             full_gen_cmd = f"{gen_cmd} {shlex.quote(template_path)} > {shlex.quote(step_fcl)}"
-            _print(f"  [step {i}] [cyan]gen[/cyan] (cmd): {full_gen_cmd}")
+            _print(f"  {step_tag} [cyan]gen[/cyan] (cmd): {_esc(full_gen_cmd)}")
             if not dry_run:
                 # shell=True only here: generator_command is a user-written shell
                 # snippet (pipes, redirection, quoting). Not needed for lar itself.
@@ -829,21 +854,21 @@ def run_loop_stage(
                 if rc != 0:
                     raise PiperError(
                         f"generator command failed at step {i}.\n"
-                        f"  Command: {full_gen_cmd}",
+                        f"  Command: {_esc(full_gen_cmd)}",
                         exit_code=rc,
                     )
         else:
             _print(
-                f"  [step {i}] [cyan]gen[/cyan] (replace): "
-                f"[dim]'{LOOP_INDEX_MARKER}'[/dim] \u2192 [bold]{_fmt_index(i)}[/bold]"
-                f"  {template_path} \u2192 {step_fcl}"
+                f"  {step_tag} [cyan]gen[/cyan] (replace): "
+                f"[dim]'{LOOP_INDEX_MARKER}'[/dim] \u2192 [bold]{_esc(_fmt_index(i))}[/bold]"
+                f"  {_esc(template_path)} \u2192 {_esc(step_fcl)}"
             )
             if not dry_run:
                 with open(template_path, "r", encoding="utf-8") as fh:
                     content = fh.read()
                 if i == skip_step and LOOP_INDEX_MARKER not in content:
                     _warn(
-                        f"stage '[bold]{stage_name}[/bold]': template '[bold]{template}[/bold]' "
+                        f"stage '[bold]{_esc(stage_name)}[/bold]': template '[bold]{_esc(template)}[/bold]' "
                         f"does not contain '{LOOP_INDEX_MARKER}' — all step FCLs will be identical."
                     )
                 content = content.replace(LOOP_INDEX_MARKER, _fmt_index(i))
@@ -866,14 +891,14 @@ def run_loop_stage(
             out_tfs_args=out_tfs_args,
             opts=opts,
             cwd=step_dir,
-            prefix=f"  [step {i}] ",
+            prefix=f"  {step_tag} ",
         )
 
         if delete_inter and not dry_run:
             for old in (prev_root_file, prev_hist_file):
                 if old is not None and os.path.isfile(old):
                     os.remove(old)
-                    _print(f"  [step {i}] [dim red]\u2717 deleted:[/dim red] {old}")
+                    _print(f"  {step_tag} [dim red]\u2717 deleted:[/dim red] {_esc(old)}")
 
         prev_root_file = step_root
         prev_hist_file = step_hist
@@ -929,32 +954,33 @@ def apply_overrides(cfg: Dict[str, Any], params: List[str]) -> None:
     """
     for param in params:
         if "=" not in param:
-            raise PiperError(f"--param '[bold]{param}[/bold]' must be in KEY=VALUE form.")
+            raise PiperError(f"--param '[bold]{_esc(param)}[/bold]' must be in KEY=VALUE form.")
         key_path, _, raw_value = param.partition("=")
         allow_new = key_path.startswith("+")
         if allow_new:
             key_path = key_path[1:]
         keys  = key_path.split(".")
         if not all(keys):
-            raise PiperError(f"--param '{param}': empty component in key path '[bold]{key_path}[/bold]'.")
+            raise PiperError(f"--param '{_esc(param)}': empty component in key path '[bold]{_esc(key_path)}[/bold]'.")
         value = _parse_override_value(raw_value)
 
         node = cfg
         for i, k in enumerate(keys):
             if not isinstance(node, dict):
-                raise PiperError(f"--param '{param}': '[bold]{'.'.join(keys[:i])}[/bold]' is not a mapping, "
-                       f"cannot set '{k}' inside it.")
+                raise PiperError(f"--param '{_esc(param)}': '[bold]{_esc('.'.join(keys[:i]))}[/bold]' is not a mapping, "
+                       f"cannot set '{_esc(k)}' inside it.")
             if k not in node:
                 known = _known_children(tuple(keys[:i]))
                 if not allow_new and k not in known:
                     parent = '.'.join(keys[:i]) or "<top level>"
                     candidates = sorted(set(node) | set(known))
-                    msg = f"--param '{param}': unknown parameter '[bold]{k}[/bold]' in {parent}."
+                    msg = (f"--param '{_esc(param)}': unknown parameter "
+                           f"'[bold]{_esc(k)}[/bold]' in {_esc(parent)}.")
                     close = difflib.get_close_matches(k, candidates, n=3)
                     if close:
-                        msg += f" Did you mean: {', '.join(close)}?"
+                        msg += f" Did you mean: {_esc(', '.join(close))}?"
                     elif candidates:
-                        msg += f" Valid names: {', '.join(candidates)}."
+                        msg += f" Valid names: {_esc(', '.join(candidates))}."
                     msg += " Use '+KEY=VALUE' to create a new key on purpose."
                     raise PiperError(msg)
                 if i < len(keys) - 1:
@@ -962,7 +988,7 @@ def apply_overrides(cfg: Dict[str, Any], params: List[str]) -> None:
             if i < len(keys) - 1:
                 node = node[k]
         node[keys[-1]] = value
-        _print(f"  [bold yellow]\u21ba[/bold yellow] override  [bold]{key_path}[/bold] = {value!r}")
+        _print(f"  [bold yellow]\u21ba[/bold yellow] override  [bold]{_esc(key_path)}[/bold] = {_esc(repr(value))}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -1012,7 +1038,7 @@ def _as_bool(value: Any, key: str) -> bool:
             return True
         if low in _FALSE_STRINGS:
             return False
-    raise PiperError(f"{key} must be a boolean (true/false), got {value!r}")
+    raise PiperError(f"{_esc(key)} must be a boolean (true/false), got {_esc(repr(value))}")
 
 
 def _as_int(value: Any, key: str, errors: List[str],
@@ -1029,7 +1055,7 @@ def _as_int(value: Any, key: str, errors: List[str],
             result = None
     if result is None or (minimum is not None and result < minimum):
         bound = f" >= {minimum}" if minimum is not None else ""
-        errors.append(f"{key} must be an integer{bound}, got {value!r}")
+        errors.append(f"{_esc(key)} must be an integer{bound}, got {_esc(repr(value))}")
         return None
     return result
 
@@ -1054,19 +1080,19 @@ def _parse_stage(name: str, raw: Any, errors: Optional[List[str]] = None) -> Opt
     instead. Returns None when the definition is invalid."""
     local: List[str] = [] if errors is None else errors
     n_before = len(local)
-    key = f"stages.{name}"
+    key = f"stages.{name}"   # raw: escaped where interpolated into a message
     stage: Optional[Stage] = None
 
     if isinstance(raw, str):
         if raw.strip():
             stage = SimpleStage(name=name, fcl=raw)
         else:
-            local.append(f"{key} must be a non-empty FCL filename")
+            local.append(f"{_esc(key)} must be a non-empty FCL filename")
     elif isinstance(raw, dict):
         stage = _parse_loop_stage(name, raw, local)
     else:
         local.append(
-            f"stage '[bold]{name}[/bold]' has unsupported definition type "
+            f"stage '[bold]{_esc(name)}[/bold]' has unsupported definition type "
             f"({type(raw).__name__}). Expected str or dict."
         )
 
@@ -1076,17 +1102,18 @@ def _parse_stage(name: str, raw: Any, errors: Optional[List[str]] = None) -> Opt
 
 
 def _parse_loop_stage(name: str, raw: Dict[str, Any], errors: List[str]) -> Optional[LoopStage]:
-    key = f"stages.{name}"
+    key = f"stages.{name}"   # raw: escaped where interpolated into a message
+    ekey = _esc(key)
     n_before = len(errors)
 
     template = raw.get("template")
     if not isinstance(template, str) or not template.strip():
-        errors.append(f"{key}.template is required and must be a non-empty string, got {template!r}")
+        errors.append(f"{ekey}.template is required and must be a non-empty string, got {_esc(repr(template))}")
         template = ""
 
     n_step: Optional[int] = None
     if raw.get("n_step") is None:
-        errors.append(f"{key}.n_step is required (an integer >= 1)")
+        errors.append(f"{ekey}.n_step is required (an integer >= 1)")
     else:
         n_step = _as_int(raw["n_step"], f"{key}.n_step", errors, minimum=1)
 
@@ -1095,7 +1122,7 @@ def _parse_loop_stage(name: str, raw: Dict[str, Any], errors: List[str]) -> Opti
         sk = _as_int(raw["skip_step"], f"{key}.skip_step", errors, minimum=0)
         if sk is not None:
             if n_step is not None and sk >= n_step:
-                errors.append(f"{key}.skip_step must be < n_step ({n_step}), got {sk}")
+                errors.append(f"{ekey}.skip_step must be < n_step ({n_step}), got {sk}")
             else:
                 skip_step = sk
 
@@ -1103,19 +1130,19 @@ def _parse_loop_stage(name: str, raw: Dict[str, Any], errors: List[str]) -> Opti
     if mode is None:
         mode = "symlink"
     if mode not in ("symlink", "move"):
-        errors.append(f"{key}.last_step_products must be 'symlink' or 'move', got {mode!r}")
+        errors.append(f"{ekey}.last_step_products must be 'symlink' or 'move', got {_esc(repr(mode))}")
 
     gen_cmd = raw.get("generator_command")
     if gen_cmd is not None and not isinstance(gen_cmd, str):
-        errors.append(f"{key}.generator_command must be a string, got {gen_cmd!r}")
+        errors.append(f"{ekey}.generator_command must be a string, got {_esc(repr(gen_cmd))}")
         gen_cmd = None
     if gen_cmd is not None:
         try:
             gen_cmd.format(gen_idx=0, loop_index=LOOP_INDEX_MARKER)
         except (KeyError, IndexError, ValueError, AttributeError, TypeError) as e:
             errors.append(
-                f"{key}.generator_command is not a valid format string "
-                f"({type(e).__name__}: {e}). Only {{gen_idx}} and {{loop_index}} may appear "
+                f"{ekey}.generator_command is not a valid format string "
+                f"({type(e).__name__}: {_esc(e)}). Only {{gen_idx}} and {{loop_index}} may appear "
                 f"in braces; literal braces must be doubled ({{{{ }}}}), "
                 f"e.g. awk '{{{{print $1}}}}'"
             )
@@ -1124,7 +1151,7 @@ def _parse_loop_stage(name: str, raw: Dict[str, Any], errors: List[str]) -> Opti
 
     index_fmt = raw.get("loop_index_format")
     if index_fmt is not None and not isinstance(index_fmt, str):
-        errors.append(f"{key}.loop_index_format must be a string, got {index_fmt!r}")
+        errors.append(f"{ekey}.loop_index_format must be a string, got {_esc(repr(index_fmt))}")
         index_fmt = None
 
     if isinstance(index_fmt, str):
@@ -1144,7 +1171,7 @@ def _check_index_format(key: str, index_fmt: str, errors: List[str]) -> None:
     try:
         probe.fmt_index(0)
     except (ValueError, TypeError, KeyError, IndexError) as e:
-        errors.append(f"{key}.loop_index_format {index_fmt!r} is invalid: {e}")
+        errors.append(f"{_esc(key)}.loop_index_format {_esc(repr(index_fmt))} is invalid: {_esc(e)}")
 
 
 def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
@@ -1159,7 +1186,7 @@ def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
     stages: Dict[str, Stage] = {}
     stages_ok = isinstance(raw_stages, dict)
     if not stages_ok:
-        errors.append(f"stages must be a mapping/object, got {type(raw_stages).__name__}")
+        errors.append(f"stages must be a mapping/object, got {_esc(type(raw_stages).__name__)}")
     else:
         for sname, sraw in raw_stages.items():
             stage = _parse_stage(str(sname), sraw, errors)
@@ -1173,7 +1200,7 @@ def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
     if not isinstance(raw_seq, list):
         errors.append(f"sequence must be a list/array, got {type(raw_seq).__name__}")
     elif not all(isinstance(x, str) for x in raw_seq):
-        errors.append(f"sequence must be a list of stage names (strings), got {raw_seq!r}")
+        errors.append(f"sequence must be a list of stage names (strings), got {_esc(repr(raw_seq))}")
     else:
         sequence = list(raw_seq)
         if not sequence:
@@ -1181,11 +1208,11 @@ def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
         if stages_ok:
             for n in dict.fromkeys(sequence):
                 if n not in raw_stages:
-                    errors.append(f"sequence: stage '{n}' is not defined in stages")
+                    errors.append(f"sequence: stage '{_esc(n)}' is not defined in stages")
         seen = set()
         for n in sequence:
             if n in seen:
-                _warn(f"stage '[bold]{n}[/bold]' appears more than once in sequence; "
+                _warn(f"stage '[bold]{_esc(n)}[/bold]' appears more than once in sequence; "
                       f"its runs write to the same directory.")
             seen.add(n)
 
@@ -1224,7 +1251,7 @@ def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
                 n_events = ne
             else:
                 errors.append(f"n_events must be an integer >= 1, or -1 for all events, "
-                              f"got {cfg['n_events']!r}")
+                              f"got {_esc(repr(cfg['n_events']))}")
     skip_events = 0
     if cfg.get("skip_events") is not None:
         skip_events = _as_int(cfg["skip_events"], "skip_events", errors) or 0
@@ -1238,11 +1265,12 @@ def _validate_config(cfg: Dict[str, Any], config_path: str) -> PipelineConfig:
     first_event = cfg.get("first_event")
     if first_event is not None:
         if not isinstance(first_event, dict):
-            errors.append(f"first_event must be a mapping with keys {list(_FIRST_EVENT_KEYS)}, got {first_event!r}")
+            errors.append(f"first_event must be a mapping with keys "
+                          f"{_esc(list(_FIRST_EVENT_KEYS))}, got {_esc(repr(first_event))}")
         else:
             missing = [k for k in _FIRST_EVENT_KEYS if k not in first_event]
             if missing:
-                errors.append(f"first_event is missing required keys: {missing}")
+                errors.append(f"first_event is missing required keys: {_esc(missing)}")
 
     pipeline_name = str(cfg.get("pipeline_name", "") or "")
 
@@ -1311,87 +1339,91 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
         _warn(f"input_files/input_file_lists are ignored because first_stage is "
               f"{cfg.first_stage}: the entry stage reads the previous stage's output.")
 
-    for i, s in enumerate(cfg.sequence):
-        # keep_last_* refer to the final element of the sequence, not to
-        # last_stage (which only truncates the run).
-        apply_keep_flags = (i == len(cfg.sequence) - 1)
+    try:
+        for i, s in enumerate(cfg.sequence):
+            # keep_last_* refer to the final element of the sequence, not to
+            # last_stage (which only truncates the run).
+            apply_keep_flags = (i == len(cfg.sequence) - 1)
 
-        stage = cfg.stages[s]   # load_pipeline_config guarantees every sequence name is defined
+            stage = cfg.stages[s]   # load_pipeline_config guarantees every sequence name is defined
 
-        _stage_rule(i, len(cfg.sequence), s, stage)
+            _stage_rule(i, len(cfg.sequence), s, stage)
 
-        if i == 0:
-            src_args = (build_input_files_args(cfg.input_files)
-                        + build_input_file_lists_args(cfg.input_file_lists))
-            check_direct = cfg.input_files
-            check_lists  = cfg.input_file_lists
-        else:
-            src_args     = ["-s", out_root_file]
-            check_direct = [out_root_file]
-            check_lists  = []
-        is_entry   = (i == cfg.first_stage)
-        event_args = entry_args if is_entry else follow_args
-
-        out_dir       = f"{base_dir}/{s}"
-        out_root_file, out_tfs_file = _stage_outputs(out_dir, s, cfg.pipeline_name)
-
-        if i < cfg.first_stage:
-            _print(f"  [dim]\u23e9 skipped (before first_stage) — output assumed at {out_root_file}[/dim]")
-            continue
-        if i > cfg.last_stage_run:
-            _print(f"  [dim]\u23e9 skipped (after last_stage)[/dim]")
-            continue
-
-        stage_start = time.monotonic()
-
-        _check_input_files(check_direct, dry_run)
-        _check_input_file_lists(check_lists, dry_run)
-
-        if not dry_run:
-            if not os.path.isdir(out_dir):
-                os.makedirs(out_dir)
-                _print(f"  [green]\u271a Created:[/green] {out_dir}")
-
-        try:
-            if isinstance(stage, LoopStage):
-                out_root_file = run_loop_stage(
-                    stage=stage,
-                    pipeline_name=cfg.pipeline_name,
-                    out_dir=out_dir,
-                    src_args=src_args,
-                    entry_args=event_args,
-                    follow_args=follow_args,
-                    is_last_stage=apply_keep_flags,
-                    keep_last_art_file=cfg.keep_last_art_file,
-                    keep_last_hist_file=cfg.keep_last_hist_file,
-                    opts=opts,
-                )
+            if i == 0:
+                src_args = (build_input_files_args(cfg.input_files)
+                            + build_input_file_lists_args(cfg.input_file_lists))
+                check_direct = cfg.input_files
+                check_lists  = cfg.input_file_lists
             else:
-                out_root_args = ["-o", out_root_file] if (not apply_keep_flags or cfg.keep_last_art_file) else []
-                out_tfs_args  = ["-T", out_tfs_file]  if (not apply_keep_flags or cfg.keep_last_hist_file) else []
-                run_lar_stage(
-                    cfg_file=stage.fcl_path or stage.fcl,   # None only for a missing FCL in dry-run
-                    src_args=src_args,
-                    event_args=event_args,
-                    out_root_args=out_root_args,
-                    out_tfs_args=out_tfs_args,
-                    opts=opts,
-                    cwd=out_dir,
+                src_args     = ["-s", out_root_file]
+                check_direct = [out_root_file]
+                check_lists  = []
+            is_entry   = (i == cfg.first_stage)
+            event_args = entry_args if is_entry else follow_args
+
+            out_dir       = f"{base_dir}/{s}"
+            out_root_file, out_tfs_file = _stage_outputs(out_dir, s, cfg.pipeline_name)
+
+            if i < cfg.first_stage:
+                _print(f"  [dim]\u23e9 skipped (before first_stage) — output assumed at {_esc(out_root_file)}[/dim]")
+                continue
+            if i > cfg.last_stage_run:
+                _print(f"  [dim]\u23e9 skipped (after last_stage)[/dim]")
+                continue
+
+            stage_start = time.monotonic()
+
+            _check_input_files(check_direct, dry_run)
+            _check_input_file_lists(check_lists, dry_run)
+
+            if not dry_run:
+                if not os.path.isdir(out_dir):
+                    os.makedirs(out_dir)
+                    _print(f"  [green]\u271a Created:[/green] {_esc(out_dir)}")
+
+            try:
+                if isinstance(stage, LoopStage):
+                    out_root_file = run_loop_stage(
+                        stage=stage,
+                        pipeline_name=cfg.pipeline_name,
+                        out_dir=out_dir,
+                        src_args=src_args,
+                        entry_args=event_args,
+                        follow_args=follow_args,
+                        is_last_stage=apply_keep_flags,
+                        keep_last_art_file=cfg.keep_last_art_file,
+                        keep_last_hist_file=cfg.keep_last_hist_file,
+                        opts=opts,
+                    )
+                else:
+                    out_root_args = ["-o", out_root_file] if (not apply_keep_flags or cfg.keep_last_art_file) else []
+                    out_tfs_args  = ["-T", out_tfs_file]  if (not apply_keep_flags or cfg.keep_last_hist_file) else []
+                    run_lar_stage(
+                        cfg_file=stage.fcl_path or stage.fcl,   # None only for a missing FCL in dry-run
+                        src_args=src_args,
+                        event_args=event_args,
+                        out_root_args=out_root_args,
+                        out_tfs_args=out_tfs_args,
+                        opts=opts,
+                        cwd=out_dir,
+                    )
+            except subprocess.CalledProcessError as exc:
+                raise PiperError(
+                    f"stage '[bold]{_esc(s)}[/bold]' failed (exit code {exc.returncode}).",
+                    exit_code=exc.returncode,
                 )
-        except subprocess.CalledProcessError as exc:
-            raise PiperError(
-                f"stage '[bold]{s}[/bold]' failed (exit code {exc.returncode}).",
-                exit_code=exc.returncode,
-            )
 
+            if not dry_run:
+                stage_secs = time.monotonic() - stage_start
+                total_secs = time.monotonic() - pipeline_start
+                stage_times.append((s, stage_secs))
+                _print_stage_timing(s, stage_secs, total_secs)
+
+    finally:
+        # Print the timing of the stages that completed, even if a stage failed
+        # or the run was interrupted.
         if not dry_run:
-            stage_secs = time.monotonic() - stage_start
-            total_secs = time.monotonic() - pipeline_start
-            stage_times.append((s, stage_secs))
-            _print_stage_timing(s, stage_secs, total_secs)
-
-    if not dry_run:
-        _print_timing_summary(stage_times)
+            _print_timing_summary(stage_times)
 
 
 # ----------------------------

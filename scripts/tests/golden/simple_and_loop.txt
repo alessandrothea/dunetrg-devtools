@@ -1,10 +1,10 @@
 $ /usr/bin/time -v lar -c gen.fcl -s <TMP>/input.root -n 7 --nskip 2 -e 1:2:3 -o <TMP>/gen/gen_mixed.art.root -T <TMP>/gen/gen_mixed.tfile.root
-   gen (replace): '@loop_index@' → 0  <TMP>/fhicl/loop_template.fcl → <TMP>/loop/step_0/loop.fcl
-   $ /usr/bin/time -v lar -c <TMP>/loop/step_0/loop.fcl -s <TMP>/gen/gen_mixed.art.root -n -1 -o <TMP>/loop/step_0/loop_mixed.art.root -T <TMP>/loop/step_0/loop_mixed.tfile.root
-   gen (replace): '@loop_index@' → 1  <TMP>/fhicl/loop_template.fcl → <TMP>/loop/step_1/loop.fcl
-   $ /usr/bin/time -v lar -c <TMP>/loop/step_1/loop.fcl -s <TMP>/loop/step_0/loop_mixed.art.root -n -1 -o <TMP>/loop/step_1/loop_mixed.art.root -T <TMP>/loop/step_1/loop_mixed.tfile.root
-   gen (replace): '@loop_index@' → 2  <TMP>/fhicl/loop_template.fcl → <TMP>/loop/step_2/loop.fcl
-   $ /usr/bin/time -v lar -c <TMP>/loop/step_2/loop.fcl -s <TMP>/loop/step_1/loop_mixed.art.root -n -1 -o <TMP>/loop/step_2/loop_mixed.art.root -T <TMP>/loop/step_2/loop_mixed.tfile.root
+  [step 0] gen (replace): '@loop_index@' → 0  <TMP>/fhicl/loop_template.fcl → <TMP>/loop/step_0/loop.fcl
+  [step 0] $ /usr/bin/time -v lar -c <TMP>/loop/step_0/loop.fcl -s <TMP>/gen/gen_mixed.art.root -n -1 -o <TMP>/loop/step_0/loop_mixed.art.root -T <TMP>/loop/step_0/loop_mixed.tfile.root
+  [step 1] gen (replace): '@loop_index@' → 1  <TMP>/fhicl/loop_template.fcl → <TMP>/loop/step_1/loop.fcl
+  [step 1] $ /usr/bin/time -v lar -c <TMP>/loop/step_1/loop.fcl -s <TMP>/loop/step_0/loop_mixed.art.root -n -1 -o <TMP>/loop/step_1/loop_mixed.art.root -T <TMP>/loop/step_1/loop_mixed.tfile.root
+  [step 2] gen (replace): '@loop_index@' → 2  <TMP>/fhicl/loop_template.fcl → <TMP>/loop/step_2/loop.fcl
+  [step 2] $ /usr/bin/time -v lar -c <TMP>/loop/step_2/loop.fcl -s <TMP>/loop/step_1/loop_mixed.art.root -n -1 -o <TMP>/loop/step_2/loop_mixed.art.root -T <TMP>/loop/step_2/loop_mixed.tfile.root
   → symlink: <TMP>/loop/loop_mixed.art.root → step_2/loop_mixed.art.root
   → symlink: <TMP>/loop/loop_mixed.tfile.root → step_2/loop_mixed.tfile.root
 $ /usr/bin/time -v lar -c ana.fcl -s <TMP>/loop/loop_mixed.art.root -n -1 -o <TMP>/ana/ana_mixed.art.root -T <TMP>/ana/ana_mixed.tfile.root
