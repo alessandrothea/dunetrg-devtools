@@ -33,7 +33,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 # Constants
 # ----------------------------
 
-_GDB_PREFIX = 'gdb -q -ex "catch throw" -ex run --args'
+_GDB_PREFIX = ("gdb", "-q", "-ex", "catch throw", "-ex", "run", "--args")
+_TIME_PREFIX = ("/usr/bin/time", "-v")
+
+# Input names with these prefixes are remote URLs: never made absolute/checked on disk.
+_URL_PREFIXES = ("http://", "https://", "root://", "xroot://")
 
 # Marker for the implicit (no generator_command) FCL template fallback.
 # Safe in FHiCL: the language uses @word:: or @nil, never @word@ with trailing @.
@@ -195,18 +199,24 @@ def as_input_files(node: Any, key: str = "input_files",
     return []
 
 
-def _build_source_args(flag: str, files: Sequence[str]) -> str:
+def _is_url(s: str) -> bool:
+    """True for remote inputs (http/https/root/xroot) that must be passed through untouched."""
+    return s.startswith(_URL_PREFIXES)
+
+
+def _build_source_args(flag: str, files: Sequence[str]) -> List[str]:
+    """argv fragment `[flag, path, flag, path, ...]`; local paths are made absolute."""
     args: List[str] = []
     for f in files:
-        args.extend([flag, shlex.quote(str(pathlib.Path(f).absolute()))])
-    return ' '.join(args)
+        args.extend([flag, f if _is_url(f) else str(pathlib.Path(f).absolute())])
+    return args
 
 
-def build_input_files_args(files: Sequence[str]) -> str:
+def build_input_files_args(files: Sequence[str]) -> List[str]:
     return _build_source_args("-s", files)
 
 
-def build_input_file_lists_args(lists: Sequence[str]) -> str:
+def build_input_file_lists_args(lists: Sequence[str]) -> List[str]:
     return _build_source_args("-S", lists)
 
 
@@ -221,7 +231,9 @@ def _read_list_file(path: str) -> List[str]:
 
 
 def _search_env_path(name: str, path_str: str) -> Optional[str]:
-    """Search a colon-separated path string for *name* and return the first match, or None."""
+    """Search a colon-separated path string for *name* and return the first match, or None.
+    The result is os.path.join(directory, name), so it is absolute exactly when the
+    matching directory entry was absolute."""
     for directory in path_str.split(":"):
         if not directory:
             continue
@@ -247,14 +259,27 @@ def _resolve_config_path(name: str) -> str:
     )
 
 
-def _resolve_fcl(name: str) -> Optional[str]:
-    """Return the resolved path of a FCL file, or None if not found.
-    Checks: absolute path, CWD-relative path, then FHICL_FILE_PATH."""
+def _resolve_fcl(name: str, bare_if_absolute_dir: bool = False) -> Optional[Tuple[str, str]]:
+    """Locate a FCL file. Returns (found, stored) or None if not found.
+
+    Lookup order: absolute path, CWD-relative path, then FHICL_FILE_PATH.
+    *found* is the path where the file lives (for display). *stored* is what to
+    use later, from any working directory:
+      - absolute input name              -> unchanged
+      - CWD match / relative-dir match   -> os.path.abspath(match)
+      - match in an absolute FHICL dir   -> the bare *name* if *bare_if_absolute_dir*
+                                            (lar does its own lookup), else the found path.
+    """
     if os.path.isabs(name):
-        return name if os.path.isfile(name) else None
+        return (name, name) if os.path.isfile(name) else None
     if os.path.isfile(name):
-        return name
-    return _search_env_path(name, os.environ.get("FHICL_FILE_PATH", ""))
+        return name, os.path.abspath(name)
+    found = _search_env_path(name, os.environ.get("FHICL_FILE_PATH", ""))
+    if found is None:
+        return None
+    if os.path.isabs(found):
+        return found, (name if bare_if_absolute_dir else found)
+    return found, os.path.abspath(found)
 
 
 # ----------------------------
@@ -266,7 +291,7 @@ class SimpleStage:
     """A stage running one FCL file as-is."""
     name:     str
     fcl:      str
-    fcl_path: Optional[str] = None      # resolved path (filled in by a later step)
+    fcl_path: Optional[str] = None      # set by preflight_check_fcls (see _resolve_fcl)
 
     @property
     def kind_label(self) -> str:
@@ -289,7 +314,7 @@ class LoopStage:
     delete_intermediate: bool = False
     index_format:        Optional[str] = None
     last_step_mode:      str = "symlink"
-    template_path:       Optional[str] = None   # resolved path (filled in by a later step)
+    template_path:       Optional[str] = None   # set by preflight_check_fcls (see _resolve_fcl)
 
     @property
     def kind_label(self) -> str:
@@ -329,7 +354,7 @@ class PipelineConfig:
     first_stage:         int
     last_stage_run:      int             # resolved index of the last stage to execute
     first_event:         Any
-    first_event_opt:     str             # pre-built -e flag string (empty if not set)
+    first_event_opt:     List[str]       # pre-built lar argv fragment, e.g. ["-e", "1:2:3"] (empty if not set)
     keep_last_art_file:  bool
     keep_last_hist_file: bool
     input_files:         List[str]
@@ -360,7 +385,7 @@ def _check_input_files(files: List[str], dry_run: bool) -> None:
         return
     missing: List[str] = []
     for f in files:
-        if f.startswith(("http://", "https://", "root://", "xroot://")):
+        if _is_url(f):
             if dry_run:
                 _print(f"  [blue]↗[/blue] input url:       [dim]{f}[/dim]")
         elif os.path.isfile(f):
@@ -393,33 +418,43 @@ def _check_input_file_lists(list_files: List[str], dry_run: bool) -> None:
 # FCL resolution / preflight
 # ----------------------------
 
-def _resolve_fhicl_template(filename: str, dry_run: bool = False) -> str:
-    """Search FHICL_FILE_PATH for a template FCL file."""
-    fhicl_path = os.environ.get("FHICL_FILE_PATH", "")
-    found = _search_env_path(filename, fhicl_path)
-    if found:
-        return found
-    if dry_run:
-        _warn(
-            f"template '[bold]{filename}[/bold]' not found in FHICL_FILE_PATH — "
-            f"using placeholder in dry-run output."
-        )
-        return f"<{filename}>"
-    raise PiperError(
-        f"template '[bold]{filename}[/bold]' not found in FHICL_FILE_PATH.\n"
-        f"  FHICL_FILE_PATH={fhicl_path!r}"
-    )
+def _resolve_stage_fcls(cfg: PipelineConfig, dry_run: bool
+                        ) -> List[Tuple[int, str, str, Optional[str]]]:
+    """Resolve the FCL of every in-range stage once and store the result on the
+    stage (SimpleStage.fcl_path / LoopStage.template_path). Returns display rows
+    (idx, stage name, fcl name, found path or None).
 
-
-def preflight_check_fcls(cfg: PipelineConfig, dry_run: bool) -> None:
-    """Check that all FCL files for stages that will run can be resolved.
-    Collects all failures before reporting so the user sees everything at once."""
+    Lookup (both stage kinds): absolute path, CWD, FHICL_FILE_PATH. In dry-run a
+    missing loop template gets a '<name>' placeholder (with a warning); a missing
+    simple FCL stays unresolved (None)."""
     rows: List[Tuple[int, str, str, Optional[str]]] = []
     for idx, name in enumerate(cfg.sequence):
         if idx < cfg.first_stage or idx > cfg.last_stage_run:
             continue
-        fcl_name = cfg.stages[name].fcl_name
-        rows.append((idx, name, fcl_name, _resolve_fcl(fcl_name)))
+        stage = cfg.stages[name]
+        hit = _resolve_fcl(stage.fcl_name, bare_if_absolute_dir=isinstance(stage, SimpleStage))
+        found = hit[0] if hit else None
+        stored = hit[1] if hit else None
+        if isinstance(stage, LoopStage):
+            if stored is None and dry_run:
+                _warn(
+                    f"template '[bold]{stage.template}[/bold]' not found in FHICL_FILE_PATH — "
+                    f"using placeholder in dry-run output."
+                )
+                stage.template_path = f"<{stage.template}>"
+            else:
+                stage.template_path = stored
+        else:
+            stage.fcl_path = stored
+        rows.append((idx, name, stage.fcl_name, found))
+    return rows
+
+
+def preflight_check_fcls(cfg: PipelineConfig, dry_run: bool) -> None:
+    """Resolve all FCL files for stages that will run (storing the results on the
+    stages) and report. Collects all failures before reporting so the user sees
+    everything at once."""
+    rows = _resolve_stage_fcls(cfg, dry_run)
 
     missing = [r for r in rows if r[3] is None]
 
@@ -632,67 +667,99 @@ def _step_dir(out_dir: str, i: int, n_digits: int) -> str:
     return f"{out_dir}/step_{i:0{n_digits}d}"
 
 
+def _time_available() -> bool:
+    """True if /usr/bin/time (GNU time, used for `-v`) is executable on this host."""
+    return os.access("/usr/bin/time", os.X_OK)
+
+
+def _lar_argv(
+    cfg_file: str,
+    src_args: Sequence[str],
+    nev_args: Sequence[str],
+    skip_events_args: Sequence[str],
+    out_root_args: Sequence[str],
+    out_tfs_args: Sequence[str],
+    opts: RunOptions,
+    first_event_args: Sequence[str] = (),
+) -> List[str]:
+    """Build the argv of one `lar` call (wrapped in gdb, or /usr/bin/time -v)."""
+    argv: List[str] = [
+        "lar", "-c", cfg_file,
+        *src_args, *nev_args, *skip_events_args, *first_event_args,
+        *out_root_args, *out_tfs_args,
+    ]
+    if opts.use_gdb:
+        # gdb must run lar itself, so there is no time wrapper under gdb.
+        return [*_GDB_PREFIX, *argv]
+    if opts.timeit:
+        return [*_TIME_PREFIX, *argv]
+    return argv
+
+
 def run_lar_stage(
     cfg_file: str,
-    src_file_opt: str,
-    nev_opt: str,
-    skip_events_opt: str,
-    out_root_opt: str,
-    out_tfs_opt: str,
+    src_args: Sequence[str],
+    nev_args: Sequence[str],
+    skip_events_args: Sequence[str],
+    out_root_args: Sequence[str],
+    out_tfs_args: Sequence[str],
     opts: RunOptions,
+    cwd: str,
     prefix: str = "",
-    first_event_opt: str = "",
+    first_event_args: Sequence[str] = (),
 ) -> None:
-    """Build and optionally execute a single `lar` command."""
-    cmd_tokens = [
-        'lar',
-        f'-c {shlex.quote(cfg_file)}',
-        src_file_opt,
-        nev_opt,
-        skip_events_opt,
-        first_event_opt,
-        out_root_opt,
-        out_tfs_opt,
-    ]
-
-    if opts.timeit:
-        cmd_tokens = ['/usr/bin/time', '-v'] + cmd_tokens
-    cmd_line = ' '.join(t for t in cmd_tokens if t)
-    if opts.use_gdb:
-        cmd_line = f"{_GDB_PREFIX} {cmd_line}"
-    _print(f"{prefix}[bold]$[/bold] [cyan]{cmd_line}[/cyan]")
+    """Build, print and (unless dry-run) execute a single `lar` command in *cwd*.
+    lar writes straight to the terminal; a failure raises CalledProcessError."""
+    argv = _lar_argv(cfg_file, src_args, nev_args, skip_events_args,
+                     out_root_args, out_tfs_args, opts, first_event_args)
+    _print(f"{prefix}[bold]$[/bold] [cyan]{shlex.join(argv)}[/cyan]")
 
     if opts.dry_run:
         return
 
-    # shell=True is intentional: lar is invoked as a shell command and may
-    # rely on shell environment setup (aliases, UPS/spack env, etc.).
-    with subprocess.Popen(
-        cmd_line,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        shell=True,
-    ) as proc:
-        for line in proc.stdout:
-            print(line, end="")   # raw larsoft output — intentionally unstyled
-        rc = proc.wait()
-        if rc != 0:
-            raise subprocess.CalledProcessError(rc, proc.args)
+    sys.stdout.flush()   # keep our output ordered before the child's
+    try:
+        subprocess.run(argv, cwd=cwd, check=True)
+    except FileNotFoundError as exc:
+        raise PiperError(f"cannot execute '{argv[0]}': {exc.strerror or exc}", exit_code=127)
+
+
+def _publish_last_step(pairs: Sequence[Tuple[str, str]], mode: str,
+                       out_dir: str, dry_run: bool) -> None:
+    """Place the last step's outputs (src, dst) at the stage level, by relative
+    symlink (mode "symlink") or move (mode "move"). Anything already at the
+    destination is replaced; a missing source is warned about and skipped."""
+    for src, dst in pairs:
+        if mode == "symlink":
+            # Relative targets keep the directory structure portable.
+            rel_target = os.path.relpath(src, out_dir)
+            _print(f"  [dim]\u2192 symlink:[/dim] [cyan]{dst}[/cyan] \u2192 [dim]{rel_target}[/dim]")
+        else:
+            _print(f"  [dim]\u2192 move:[/dim] [cyan]{src}[/cyan] \u2192 [dim]{dst}[/dim]")
+        if dry_run:
+            continue
+        if not os.path.exists(src):
+            _warn(f"last-step output not found, not publishing: [bold]{src}[/bold]")
+            continue
+        if os.path.lexists(dst):
+            os.unlink(dst)
+        if mode == "symlink":
+            os.symlink(rel_target, dst)
+        else:
+            shutil.move(src, dst)
 
 
 def run_loop_stage(
     stage: LoopStage,
     pipeline_name: str,
     out_dir: str,
-    src_file_opt: str,
-    nev_opt: str,
+    src_args: Sequence[str],
+    nev_args: Sequence[str],
     is_last_stage: bool,
     keep_last_art_file: bool,
     keep_last_hist_file: bool,
     opts: RunOptions,
-    first_event_opt: str = "",
+    first_event_args: Sequence[str] = (),
 ) -> str:
     """
     Execute a loop stage: run `lar` n_step times with per-step FCLs.
@@ -709,19 +776,24 @@ def run_loop_stage(
     last_step_mode = stage.last_step_mode
     _fmt_index     = stage.fmt_index
 
-    template_path = _resolve_fhicl_template(template, dry_run=dry_run)
+    template_path = stage.template_path   # resolved once by preflight_check_fcls
+    if template_path is None:
+        if not dry_run:
+            raise PiperError(f"template '[bold]{template}[/bold]' of stage '{stage_name}' was not resolved.")
+        template_path = f"<{template}>"
 
+    step_src_args: List[str]
     if skip_step > 0:
         last_skipped_dir  = _step_dir(out_dir, skip_step - 1, n_digits)
         last_skipped_root, _ = _stage_outputs(last_skipped_dir, stage_name, pipeline_name)
-        step_src_opt = f"-s {shlex.quote(last_skipped_root)}"
+        step_src_args = ["-s", last_skipped_root]
         _check_input_files([last_skipped_root], dry_run)
         _print(
             f"  [dim]\u23e9 skipping steps [bold]0..{skip_step - 1}[/bold]; "
             f"assuming input: {last_skipped_root}[/dim]"
         )
     else:
-        step_src_opt = src_file_opt
+        step_src_args = list(src_args)
 
     prev_root_file: Optional[str] = None
     prev_hist_file: Optional[str] = None
@@ -752,14 +824,10 @@ def run_loop_stage(
             full_gen_cmd = f"{gen_cmd} {shlex.quote(template_path)} > {shlex.quote(step_fcl)}"
             _print(f"  [step {i}] [cyan]gen[/cyan] (cmd): {full_gen_cmd}")
             if not dry_run:
-                with subprocess.Popen(
-                    full_gen_cmd, shell=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True,
-                ) as proc:
-                    for line in proc.stdout:
-                        print(line, end="")
-                    rc = proc.wait()
+                # shell=True only here: generator_command is a user-written shell
+                # snippet (pipes, redirection, quoting). Not needed for lar itself.
+                sys.stdout.flush()
+                rc = subprocess.run(full_gen_cmd, shell=True, cwd=step_dir).returncode
                 if rc != 0:
                     raise PiperError(
                         f"generator command failed at step {i}.\n"
@@ -785,30 +853,24 @@ def run_loop_stage(
                     fh.write(content)
 
         # --- lar invocation ---
-        out_root_opt = (
-            f"-o {shlex.quote(step_root)}"
-            if (not step_is_last) or last_makes_root
-            else ''
+        out_root_args = (
+            ["-o", step_root] if (not step_is_last) or last_makes_root else []
         )
-        out_tfs_opt = (
-            f"-T {shlex.quote(step_hist)}"
-            if (not step_is_last) or last_makes_hist
-            else ''
+        out_tfs_args = (
+            ["-T", step_hist] if (not step_is_last) or last_makes_hist else []
         )
-
-        if not dry_run:
-            os.chdir(step_dir)
 
         run_lar_stage(
             cfg_file=step_fcl,
-            src_file_opt=step_src_opt,
-            nev_opt=nev_opt,
-            skip_events_opt='',   # skip_events applies only to the first non-loop stage
-            out_root_opt=out_root_opt,
-            out_tfs_opt=out_tfs_opt,
+            src_args=step_src_args,
+            nev_args=nev_args,
+            skip_events_args=[],   # skip_events applies only to the first non-loop stage
+            out_root_args=out_root_args,
+            out_tfs_args=out_tfs_args,
             opts=opts,
+            cwd=step_dir,
             prefix=f"  [step {i}] ",
-            first_event_opt=first_event_opt if i == skip_step else '',
+            first_event_args=first_event_args if i == skip_step else [],
         )
 
         if delete_inter and prev_root_file is not None and not dry_run:
@@ -818,36 +880,19 @@ def run_loop_stage(
 
         prev_root_file = step_root
         prev_hist_file = step_hist
-        step_src_opt   = f"-s {shlex.quote(step_root)}"
-
-    if not dry_run:
-        os.chdir(out_dir)
+        step_src_args  = ["-s", step_root]
 
     # Place the last step's outputs in out_dir so downstream stages and the
     # user can reference them at the stage level without knowing the step index.
     link_root, link_hist = _stage_outputs(out_dir, stage_name, pipeline_name)
 
     # Only publish the last step's outputs that were actually produced.
-    pairs = []
+    pairs: List[Tuple[str, str]] = []
     if last_makes_root:
         pairs.append((prev_root_file, link_root))
     if last_makes_hist:
         pairs.append((prev_hist_file, link_hist))
-
-    if last_step_mode == "symlink":
-        # Relative targets keep the directory structure portable.
-        for target, link in pairs:
-            rel_target = os.path.relpath(target, out_dir)
-            _print(f"  [dim]\u2192 symlink:[/dim] [cyan]{link}[/cyan] \u2192 [dim]{rel_target}[/dim]")
-            if not dry_run:
-                if os.path.islink(link):
-                    os.unlink(link)
-                os.symlink(rel_target, link)
-    else:  # "move"
-        for src, dst in pairs:
-            _print(f"  [dim]\u2192 move:[/dim] [cyan]{src}[/cyan] \u2192 [dim]{dst}[/dim]")
-            if not dry_run:
-                shutil.move(src, dst)
+    _publish_last_step(pairs, last_step_mode, out_dir, dry_run)
 
     return link_root
 
@@ -943,11 +988,11 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _build_first_event_opt(first_event: Any) -> str:
-    """Convert a (validated) first_event config value to a lar -e option string."""
+def _build_first_event_opt(first_event: Any) -> List[str]:
+    """Convert a (validated) first_event config value to a lar -e argv fragment."""
     if not isinstance(first_event, dict):
-        return ''
-    return f"-e {first_event['run']}:{first_event['subrun']}:{first_event['event']}"
+        return []
+    return ["-e", f"{first_event['run']}:{first_event['subrun']}:{first_event['event']}"]
 
 
 # ----------------------------
@@ -1067,6 +1112,16 @@ def _parse_loop_stage(name: str, raw: Dict[str, Any], errors: List[str]) -> Opti
     if gen_cmd is not None and not isinstance(gen_cmd, str):
         errors.append(f"{key}.generator_command must be a string, got {gen_cmd!r}")
         gen_cmd = None
+    if gen_cmd is not None:
+        try:
+            gen_cmd.format(gen_idx=0, loop_index=LOOP_INDEX_MARKER)
+        except (KeyError, IndexError, ValueError, AttributeError, TypeError) as e:
+            errors.append(
+                f"{key}.generator_command is not a valid format string "
+                f"({type(e).__name__}: {e}). Only {{gen_idx}} and {{loop_index}} may appear "
+                f"in braces; literal braces must be doubled ({{{{ }}}}), "
+                f"e.g. awk '{{{{print $1}}}}'"
+            )
 
     delete_inter = _opt_bool(raw, "delete_intermediate_products", False, errors, prefix=f"{key}.")
 
@@ -1226,6 +1281,16 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
     base_dir      = os.getcwd()
     out_root_file = ""
 
+    # preflight_check_fcls normally resolved every FCL already; resolve here if
+    # run_pipeline is called directly (raises PiperError for missing FCLs).
+    in_range = [cfg.stages[n] for k, n in enumerate(cfg.sequence)
+                if cfg.first_stage <= k <= cfg.last_stage_run]
+    if any((st.template_path if isinstance(st, LoopStage) else st.fcl_path) is None
+           for st in in_range):
+        if any(r[3] is None for r in _resolve_stage_fcls(cfg, dry_run)) and not dry_run:
+            raise PiperError("FCL file(s) could not be resolved. "
+                             "Check FHICL_FILE_PATH and stage definitions.")
+
     for i, s in enumerate(cfg.sequence):
         # keep_last_* refer to the final element of the sequence, not to
         # last_stage (which only truncates the run).
@@ -1236,24 +1301,20 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
         _stage_rule(i, len(cfg.sequence), s, stage)
 
         if i == 0:
-            nev_opt = f"-n {cfg.n_events}"
+            nev_args = ["-n", str(cfg.n_events)]
             if not cfg.input_files and not cfg.input_file_lists:
-                src_file_opt    = ''
-                skip_events_opt = ''
+                src_args         = []
+                skip_events_args = []
             else:
-                parts = []
-                if cfg.input_files:
-                    parts.append(build_input_files_args(cfg.input_files))
-                if cfg.input_file_lists:
-                    parts.append(build_input_file_lists_args(cfg.input_file_lists))
-                src_file_opt    = ' '.join(parts)
-                skip_events_opt = f"--nskip {cfg.skip_events}"
+                src_args = (build_input_files_args(cfg.input_files)
+                            + build_input_file_lists_args(cfg.input_file_lists))
+                skip_events_args = ["--nskip", str(cfg.skip_events)]
             check_direct = cfg.input_files
             check_lists  = cfg.input_file_lists
         else:
-            nev_opt         = "-n -1"
-            src_file_opt    = f"-s {shlex.quote(out_root_file)}"
-            skip_events_opt = ''
+            nev_args         = ["-n", "-1"]
+            src_args         = ["-s", out_root_file]
+            skip_events_args = []
             check_direct    = [out_root_file]
             check_lists     = []
 
@@ -1276,7 +1337,6 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
             if not os.path.isdir(out_dir):
                 os.makedirs(out_dir)
                 _print(f"  [green]\u271a Created:[/green] {out_dir}")
-            os.chdir(out_dir)
 
         try:
             if isinstance(stage, LoopStage):
@@ -1284,26 +1344,27 @@ def run_pipeline(cfg: PipelineConfig, opts: RunOptions) -> None:
                     stage=stage,
                     pipeline_name=cfg.pipeline_name,
                     out_dir=out_dir,
-                    src_file_opt=src_file_opt,
-                    nev_opt=nev_opt,
+                    src_args=src_args,
+                    nev_args=nev_args,
                     is_last_stage=apply_keep_flags,
                     keep_last_art_file=cfg.keep_last_art_file,
                     keep_last_hist_file=cfg.keep_last_hist_file,
                     opts=opts,
-                    first_event_opt=cfg.first_event_opt,
+                    first_event_args=cfg.first_event_opt,
                 )
             else:
-                out_root_opt = f"-o {shlex.quote(out_root_file)}" if (not apply_keep_flags or cfg.keep_last_art_file) else ''
-                out_tfs_opt  = f"-T {shlex.quote(out_tfs_file)}"  if (not apply_keep_flags or cfg.keep_last_hist_file) else ''
+                out_root_args = ["-o", out_root_file] if (not apply_keep_flags or cfg.keep_last_art_file) else []
+                out_tfs_args  = ["-T", out_tfs_file]  if (not apply_keep_flags or cfg.keep_last_hist_file) else []
                 run_lar_stage(
-                    cfg_file=stage.fcl,
-                    src_file_opt=src_file_opt,
-                    nev_opt=nev_opt,
-                    skip_events_opt=skip_events_opt,
-                    out_root_opt=out_root_opt,
-                    out_tfs_opt=out_tfs_opt,
+                    cfg_file=stage.fcl_path or stage.fcl,   # None only for a missing FCL in dry-run
+                    src_args=src_args,
+                    nev_args=nev_args,
+                    skip_events_args=skip_events_args,
+                    out_root_args=out_root_args,
+                    out_tfs_args=out_tfs_args,
                     opts=opts,
-                    first_event_opt=cfg.first_event_opt,
+                    cwd=out_dir,
+                    first_event_args=cfg.first_event_opt,
                 )
         except subprocess.CalledProcessError as exc:
             raise PiperError(
@@ -1336,7 +1397,14 @@ def main() -> None:
         if args.summary:
             return
 
-        opts = RunOptions(dry_run=args.dry_run, use_gdb=args.gdb, timeit=not args.no_timeit)
+        timeit = not args.no_timeit
+        if timeit and args.gdb:
+            _print("[dim]note: timing (/usr/bin/time) is disabled under --gdb[/dim]")
+            timeit = False
+        elif timeit and not _time_available():
+            _warn("/usr/bin/time not found; timing of lar calls is disabled.")
+            timeit = False
+        opts = RunOptions(dry_run=args.dry_run, use_gdb=args.gdb, timeit=timeit)
         run_pipeline(cfg, opts)
     except PiperError as e:
         _error(str(e))

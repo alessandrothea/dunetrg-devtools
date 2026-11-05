@@ -130,7 +130,7 @@ def test_default_dry_run_wraps_with_time(run_piper, tmp_path):
 
 def test_gdb_prefix_is_present(run_piper):
     out, _, _ = run_piper(["-n", "-g"], card_simple())
-    assert 'gdb -q -ex "catch throw" -ex run --args' in out
+    assert "gdb -q -ex 'catch throw' -ex run --args lar" in out
 
 
 def test_summary_mode_runs_nothing_and_prints_no_commands(run_piper):
@@ -536,3 +536,185 @@ def test_validation_failure_exits_nonzero_via_main(run_piper):
     card["stages"]["loop"]["n_step"] = 0
     out, err, code = run_piper(["-n"], card)
     assert code != 0 and "invalid pipeline configuration" in err
+
+
+# ------------------------------------------------------------ WP4
+import subprocess
+import sys
+
+
+def test_is_url_and_source_args(lar_piper, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for u in ("http://h/x", "https://h/x", "root://host//eos/x.root", "xroot://h//x"):
+        assert lar_piper._is_url(u)
+    assert not lar_piper._is_url("/eos/x.root") and not lar_piper._is_url("a/root://x")
+    args = lar_piper.build_input_files_args(["root://host//eos/x.root", "rel/in.root"])
+    assert args == ["-s", "root://host//eos/x.root", "-s", str(tmp_path / "rel/in.root")]
+    assert lar_piper.build_input_file_lists_args(["l.txt"]) == ["-S", str(tmp_path / "l.txt")]
+
+
+def _stages(lar_piper, card, tmp_path):
+    return _load(lar_piper, card, tmp_path)
+
+
+def test_fcl_in_launch_cwd_stored_absolute(lar_piper, tmp_path, monkeypatch, fhicl_dir):
+    (tmp_path / "local.fcl").write_text("#")
+    monkeypatch.chdir(tmp_path)
+    card = card_simple()
+    card["stages"]["gen"] = "local.fcl"
+    cfg = _load(lar_piper, card, tmp_path)
+    lar_piper.preflight_check_fcls(cfg, False)
+    assert cfg.stages["gen"].fcl_path == str(tmp_path / "local.fcl")
+
+
+def test_fcl_via_relative_fhicl_path_entry_stored_absolute(lar_piper, tmp_path, monkeypatch):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    for n in ("gen.fcl", "detsim.fcl", "reco.fcl"):
+        (sub / n).write_text("#")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FHICL_FILE_PATH", "sub")
+    cfg = _load(lar_piper, card_simple(), tmp_path)
+    lar_piper.preflight_check_fcls(cfg, False)
+    assert cfg.stages["gen"].fcl_path == str(sub / "gen.fcl")
+
+
+def test_fcl_in_absolute_fhicl_dir_keeps_bare_name(lar_piper, tmp_path, monkeypatch, fhicl_dir):
+    monkeypatch.chdir(tmp_path)
+    cfg = _load(lar_piper, card_simple(), tmp_path)
+    lar_piper.preflight_check_fcls(cfg, False)
+    assert cfg.stages["gen"].fcl_path == "gen.fcl"
+
+
+def test_loop_template_stored_absolute(lar_piper, tmp_path, monkeypatch, fhicl_dir):
+    monkeypatch.chdir(tmp_path)
+    cfg = _load(lar_piper, loop_card(None), tmp_path)
+    lar_piper.preflight_check_fcls(cfg, False)
+    assert cfg.stages["loop"].template_path == str(fhicl_dir / "loop_template.fcl")
+
+
+def test_dry_run_missing_template_warns_with_placeholder(run_piper):
+    card = loop_card(None)
+    card["stages"]["loop"]["template"] = "absent.fcl"
+    out, err, code = run_piper(["-n"], card)
+    assert code == 0 and "<absent.fcl>" in out and "absent.fcl" in err
+
+
+def test_gdb_dry_run_argv_has_no_time(run_piper):
+    out, err, code = run_piper(["-n", "--gdb"], card_simple())
+    assert code == 0
+    cmds = [l for l in out.splitlines() if "$ " in l]
+    assert cmds and all("/usr/bin/time" not in l for l in cmds)
+    assert all("$ gdb -q -ex 'catch throw' -ex run --args lar" in l for l in cmds)
+    assert "disabled under --gdb" in out
+
+
+def test_time_unavailable_warns_and_disables(run_piper, lar_piper, monkeypatch):
+    monkeypatch.setattr(lar_piper, "_time_available", lambda: False)
+    out, err, code = run_piper(["-n"], card_simple())
+    assert code == 0
+    assert "/usr/bin/time" not in out.replace("not found", "")
+    assert "$ lar -c gen.fcl" in out
+    assert "/usr/bin/time not found" in err
+
+
+def _fake_run(calls, rc=0):
+    def fake(argv, cwd=None, check=False, shell=False, **kw):
+        calls.append((argv, cwd, shell))
+        if rc:
+            if check:
+                raise subprocess.CalledProcessError(rc, argv)
+            return subprocess.CompletedProcess(argv, rc)
+        if not shell:
+            args = list(argv)
+            for flag in ("-o", "-T"):
+                if flag in args:
+                    pathlib.Path(args[args.index(flag) + 1]).write_text("x")
+        return subprocess.CompletedProcess(argv, 0)
+    return fake
+
+
+def _exec_card():
+    return {
+        "pipeline_name": "p", "n_events": 2,
+        "stages": {"gen": "gen.fcl",
+                   "loop": {"template": "loop_template.fcl", "n_step": 2}},
+        "sequence": ["gen", "loop"],
+    }
+
+
+def test_execution_uses_argv_lists_and_cwd(run_piper, lar_piper, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(subprocess, "run", _fake_run(calls))
+    before = tmp_path
+    out, err, code = run_piper(["--no-timeit"], _exec_card())
+    assert code == 0, err
+    assert os.getcwd() == str(before)
+    assert [c[2] for c in calls] == [False] * 3
+    assert all(isinstance(c[0], list) and c[0][0] == "lar" for c in calls)
+    assert [c[1] for c in calls] == [
+        f"{tmp_path}/gen", f"{tmp_path}/loop/step_0", f"{tmp_path}/loop/step_1"]
+    assert calls[0][0][:3] == ["lar", "-c", "gen.fcl"]
+    assert calls[1][0][:3] == ["lar", "-c", f"{tmp_path}/loop/step_0/loop.fcl"]
+    # last step published as symlinks
+    link = tmp_path / "loop" / "loop_p.art.root"
+    assert link.is_symlink() and link.exists()
+
+
+def test_execution_failure_propagates_exit_code(run_piper, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", _fake_run([], rc=3))
+    out, err, code = run_piper(["--no-timeit"], _exec_card())
+    assert code == 3 and "failed (exit code 3)" in err
+
+
+def test_generator_command_runs_in_step_dir(run_piper, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(subprocess, "run", _fake_run(calls))
+    card = _exec_card()
+    card["stages"]["loop"]["generator_command"] = "sed 's/X/{gen_idx}/'"
+    out, err, code = run_piper(["--no-timeit"], card)
+    assert code == 0, err
+    gens = [c for c in calls if c[2]]
+    assert len(gens) == 2 and gens[0][1] == f"{tmp_path}/loop/step_0"
+    assert isinstance(gens[0][0], str) and gens[0][0].startswith("sed 's/X/0/'")
+
+
+def test_run_pipeline_resolves_lazily(lar_piper, monkeypatch, tmp_path, fhicl_dir):
+    monkeypatch.chdir(tmp_path)
+    cfg = _load(lar_piper, loop_card(None), tmp_path)
+    lar_piper.run_pipeline(cfg, lar_piper.RunOptions(dry_run=True))
+    assert cfg.stages["loop"].template_path == str(fhicl_dir / "loop_template.fcl")
+
+
+def test_publish_symlink_over_existing_file(lar_piper, tmp_path):
+    (tmp_path / "step").mkdir()
+    src = tmp_path / "step" / "a.root"
+    src.write_text("new")
+    dst = tmp_path / "a.root"
+    dst.write_text("old")
+    lar_piper._publish_last_step([(str(src), str(dst))], "symlink", str(tmp_path), False)
+    assert dst.is_symlink() and dst.read_text() == "new"
+
+
+def test_publish_move_over_existing_symlink(lar_piper, tmp_path):
+    (tmp_path / "step").mkdir()
+    src = tmp_path / "step" / "a.root"
+    src.write_text("new")
+    dst = tmp_path / "a.root"
+    os.symlink("step/a.root", dst)
+    lar_piper._publish_last_step([(str(src), str(dst))], "move", str(tmp_path), False)
+    assert not dst.is_symlink() and dst.read_text() == "new" and not src.exists()
+
+
+@pytest.mark.parametrize("mode", ["symlink", "move"])
+def test_publish_missing_source_warns(lar_piper, tmp_path, capsys, mode):
+    dst = tmp_path / "a.root"
+    lar_piper._publish_last_step([(str(tmp_path / "nope"), str(dst))], mode, str(tmp_path), False)
+    assert not os.path.lexists(dst)
+    assert "not found" in capsys.readouterr().err
+
+
+def test_generator_command_literal_braces_rejected(lar_piper, tmp_path):
+    card = _loop_with(generator_command="awk '{print $1}'")
+    msg = _invalid(lar_piper, card, tmp_path)
+    assert "generator_command" in msg and "{{" in msg

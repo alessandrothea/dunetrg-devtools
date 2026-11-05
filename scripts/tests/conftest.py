@@ -55,6 +55,8 @@ def lar_piper(monkeypatch):
         mod._console = Console(width=10000, highlight=False)
         mod._err_console = Console(width=10000, stderr=True, highlight=False)
 
+    mod._time_available = lambda: True   # host-independent /usr/bin/time wrapping
+
     def _forbidden(*a, **k):
         raise AssertionError("subprocess must never be called in tests")
     monkeypatch.setattr(subprocess, "Popen", _forbidden)
